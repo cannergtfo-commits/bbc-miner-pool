@@ -31,7 +31,7 @@
       <div class="status-line"><span id="statusdot" class="dot"></span><span id="statustext">Idle</span></div>
     </div>
     <div class="hero-right">
-      <button id="startbtn" class="btn primary xl">Start mining</button>
+      <button id="startbtn" class="btn primary xl" disabled>Start mining</button>
       <button id="stopbtn" class="btn xl stop hidden">Stop mining</button>
       <div id="starthint" class="hint"></div>
     </div>
@@ -50,7 +50,7 @@
     <div class="card">
       <h2>Pool</h2>
       <div class="label">Pool address</div>
-      <input id="pool" type="text" spellcheck="false" autocomplete="off" placeholder="pool.blazarforce.net:3333">
+      <input id="pool" type="text" spellcheck="false" autocomplete="off" value="pool.blazarforce.net:3333" placeholder="pool.blazarforce.net:3333">
       <label class="toggle"><input type="checkbox" id="tls"> Use TLS</label>
       <div class="hint">Default endpoint is pool.blazarforce.net:3333. TLS uses the public certificate store unless a CA file is configured.</div>
 
@@ -59,7 +59,7 @@
       <div id="addrhint" class="hint">Paste a mainnet bbc1… address. Validation is live bech32m.</div>
 
       <div class="label sp">Worker name</div>
-      <input id="worker" type="text" spellcheck="false" autocomplete="off" placeholder="cpu0">
+      <input id="worker" type="text" spellcheck="false" autocomplete="off" placeholder="rig1">
       <div id="seterr" class="err"></div>
       <button class="btn" id="applybtn">Save settings</button>
     </div>

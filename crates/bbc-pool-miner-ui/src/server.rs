@@ -264,6 +264,10 @@ impl App {
                 "threads": settings.threads,
                 "device": settings.device,
             },
+            "opencl_devices": crate::opencl::devices()
+                .iter()
+                .map(|d| json!({ "index": d.index, "name": d.name }))
+                .collect::<Vec<_>>(),
             "miner": miner,
             "logs": log_json,
         })
@@ -521,6 +525,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use bbc_pool_miner::sanitize_worker;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -559,11 +564,14 @@ mod tests {
 
     #[tokio::test]
     async fn session_and_state_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("bbc-pool-ui-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let app = App::new(
             9,
             "tokentokentoken".into(),
             "abcdabcdabcdabcdabcdabcdabcdabcd".into(),
-            std::env::temp_dir().join(format!("bbc-pool-ui-{}", std::process::id())),
+            dir,
         );
         let router = test_router(app);
         let req = Request::builder()
@@ -592,5 +600,13 @@ mod tests {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["settings"]["pool"], "pool.blazarforce.net:3333");
+        assert_eq!(v["settings"]["device"], 0);
+        let devices = v["opencl_devices"].as_array().unwrap();
+        if devices.is_empty() {
+            assert_eq!(v["settings"]["backend"], "cpu");
+        } else {
+            assert_eq!(v["settings"]["backend"], "opencl");
+        }
+        assert!(sanitize_worker(v["settings"]["worker"].as_str().unwrap()).is_ok());
     }
 }

@@ -1,5 +1,23 @@
 # BBC mining pool (beta mainnet)
 
+## Quickstart (Mine on BBC Mainnet — 0% Fee)
+
+No toolchain and no config file. A fresh install is already pointed at `pool.blazarforce.net:3333`.
+
+1. Download `bbc-pool-miner-windows-x86_64.zip` or `bbc-pool-miner-linux-x86_64.tar.gz` from the [Latest Release](https://github.com/cannergtfo-commits/bbc-miner-pool/releases/latest).
+2. Unzip and run `start-pool-miner.bat` (Windows) or `./start-pool-miner.sh` (Linux) — it opens the **BBC Pool Miner** UI in your browser pre-configured for `pool.blazarforce.net:3333`.
+3. Paste your `bbc1q...` payout address, confirm your GPU (OpenCL) or CPU backend, and click **Start**. Watch live stats and payouts at [https://pool.blazarforce.net/](https://pool.blazarforce.net/).
+
+Leave the console window open while you mine. Closing it stops the miner.
+
+### CLI / Headless
+
+```sh
+bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1q... --backend opencl --device 0
+```
+
+Use `--backend cpu` when the machine has no OpenCL GPU.
+
 Greenfield Rust workspace for a Blazar Bot Chain (BBC) mining pool aimed at **beta mainnet**. It does not include a regtest harness and it never ships keys.
 
 Verified network facts this code targets:
@@ -130,7 +148,7 @@ Desktop UI (same visual family as `bbc-miner-ui`):
 cargo run -p bbc-pool-miner-ui -- --no-browser
 ```
 
-The UI defaults to `pool.blazarforce.net:3333`, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console.
+The UI defaults to `pool.blazarforce.net:3333`, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console. On a first launch with no `settings.json`, an OpenCL GPU selects the `opencl` backend on device 0; otherwise the backend is CPU. The worker name defaults to the machine hostname, or `rig1`.
 
 ## Dashboard
 

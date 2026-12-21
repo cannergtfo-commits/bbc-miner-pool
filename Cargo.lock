@@ -212,6 +212,7 @@ dependencies = [
  "bbc-crypto",
  "bbc-pool-miner",
  "bbc-pool-protocol",
+ "cl3",
  "http-body-util",
  "serde",
  "serde_json",
@@ -439,6 +440,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl3"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee05ef530640535e9f4fc918a9656951ac17495c2b2c6529d66c0c88a628790b"
+dependencies = [
+ "dlopen2",
+ "libc",
+ "opencl-sys",
+ "thiserror",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -584,6 +597,28 @@ dependencies = [
  "block-buffer",
  "crypto-common",
  "zeroize",
+]
+
+[[package]]
+name = "dlopen2"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60768c353d76ba6dd1b6332a5dbbdd3bc2dddadc2935f4cc6a9d0f17ca8ecb6a"
+dependencies = [
+ "dlopen2_derive",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dlopen2_derive"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aacdd87ba97c2f83ff479e881e547f776b0a7c42921be22d4391f32b6284050"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1186,6 +1221,15 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "opencl-sys"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "724440ed7501c237cf9c2ef1b61d7ca8e5ab5d33780832d995d297a89ca8badb"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "pastey"

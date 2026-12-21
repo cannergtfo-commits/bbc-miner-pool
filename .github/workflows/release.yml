@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, for example v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tag:
+    name: Check release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Accept only v* tags
+        id: check
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG#refs/tags/}"
+          if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+            echo "tag must look like v0.1.0, got: ${tag}" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Publishing ${tag}"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: tag
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86_64
+            os: windows-latest
+            kind: windows
+            artifact: bbc-pool-miner-windows-x86_64.zip
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            kind: linux
+            artifact: bbc-pool-miner-linux-x86_64.tar.gz
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read rust-toolchain.toml
+        id: rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
+          if [ -z "$channel" ]; then
+            echo "rust-toolchain.toml is missing a channel" >&2
+            exit 1
+          fi
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+          echo "Rust ${channel}"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build miner
+        run: cargo build --locked --release -p bbc-pool-miner-ui -p bbc-pool-miner
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            py=python3
+          else
+            py=python
+          fi
+          "$py" scripts/package-miner-release.py \
+            --os "${{ matrix.kind }}" \
+            --bin-dir target/release \
+            --out-dir dist
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [tag, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bbc-pool-miner-*
+          merge-multiple: true
+          path: dist
+
+      - name: Write SHA256SUMS and release notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          test -f bbc-pool-miner-linux-x86_64.tar.gz
+          test -f bbc-pool-miner-windows-x86_64.zip
+          sha256sum \
+            bbc-pool-miner-linux-x86_64.tar.gz \
+            bbc-pool-miner-windows-x86_64.zip \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cat > RELEASE_NOTES.md <<EOF
+          # BBC Pool Miner ${RELEASE_TAG}
+
+          Mine on BBC mainnet at pool.blazarforce.net:3333. The pool fee is 0%.
+
+          ## Windows
+
+          1. Download bbc-pool-miner-windows-x86_64.zip.
+          2. Unzip it and double-click start-pool-miner.bat.
+          3. Paste your bbc1q... payout address and click Start.
+
+          ## Linux
+
+          1. Download bbc-pool-miner-linux-x86_64.tar.gz.
+          2. Unpack it and run ./start-pool-miner.sh.
+          3. Paste your bbc1q... payout address and click Start.
+
+          The BBC Pool Miner UI opens in your browser already set to pool.blazarforce.net:3333. A fresh install selects an OpenCL GPU on device 0 when one is present, and otherwise uses the CPU.
+
+          Live stats and payouts: https://pool.blazarforce.net/
+
+          SHA256SUMS.txt lists the SHA-256 digest of both archives.
+          EOF
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: BBC Pool Miner ${{ needs.tag.outputs.tag }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          make_latest: true
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/bbc-pool-miner-linux-x86_64.tar.gz
+            dist/bbc-pool-miner-windows-x86_64.zip
+            dist/SHA256SUMS.txt

@@ -108,7 +108,7 @@
 
     if (document.activeElement !== $('pool')) $('pool').value = s.pool || DEFAULT_POOL;
     if (document.activeElement !== $('address')) $('address').value = s.address || '';
-    if (document.activeElement !== $('worker')) $('worker').value = s.worker || 'cpu0';
+    if (document.activeElement !== $('worker')) $('worker').value = s.worker || 'rig1';
     $('tls').checked = !!s.tls;
     $('tls').disabled = running;
     $('pool').disabled = running;
@@ -138,16 +138,19 @@
   function renderHardware(st, running) {
     const s = st.settings;
     const tabs = ['cpu', 'cuda', 'opencl'];
-    if (!tabs.includes(hwTab)) hwTab = 'cpu';
+    const gpus = st.opencl_devices || [];
+    if (!tabs.includes(hwTab)) hwTab = gpus.length ? 'opencl' : 'cpu';
     const hw = $('hwseg');
     hw.replaceChildren();
     const labels = { cpu: 'CPU', cuda: 'GPU · NVIDIA (CUDA)', opencl: 'GPU · OpenCL' };
     tabs.forEach((t) => {
-      const locked = t !== 'cpu';
+      const locked = t === 'cuda' || (t === 'opencl' && gpus.length === 0);
       const b = el('button', (hwTab === t ? 'sel ' : '') + (locked ? 'locked' : ''), (locked ? '🔒 ' : '') + labels[t]);
-      b.disabled = running;
-      if (locked) b.title = 'GPU kernels from bbc-miner-gpu plug in here. This build ships the stub.';
+      b.disabled = running || locked;
+      if (t === 'cuda') b.title = 'CUDA kernels are not linked in this build.';
+      if (t === 'opencl' && locked) b.title = 'No OpenCL GPU was detected.';
       b.addEventListener('click', () => {
+        if (locked || running) return;
         hwTab = t;
         act(() => api('/api/settings', { backend: t }), 'seterr');
       });
@@ -164,10 +167,25 @@
     if (hwTab !== 'cpu') {
       const sel = $('devsel');
       sel.replaceChildren();
-      const o = el('option', null, String(s.device) + ': bbc-miner-gpu (not linked)');
-      o.value = s.device;
-      sel.appendChild(o);
-      sel.disabled = true;
+      if (hwTab === 'opencl' && gpus.length) {
+        gpus.forEach((d) => {
+          const o = el('option', null, d.index + ': ' + d.name);
+          o.value = String(d.index);
+          sel.appendChild(o);
+        });
+        if (document.activeElement !== sel) {
+          const wanted = String(s.device || 0);
+          sel.value = [...sel.options].some((o) => o.value === wanted) ? wanted : '0';
+        }
+        sel.disabled = running;
+        $('gpuhint').textContent = 'OpenCL GPU detected. Device 0 is selected. Switch to CPU to mine on the processor.';
+      } else {
+        const o = el('option', null, String(s.device) + ': bbc-miner-gpu (not linked)');
+        o.value = s.device;
+        sel.appendChild(o);
+        sel.disabled = true;
+        $('gpuhint').textContent = 'GPU kernels from bbc-miner-gpu plug in through the same backend trait as the CPU path. This build ships the trait and a stub.';
+      }
     }
   }
 
@@ -223,6 +241,11 @@
   $('threads').addEventListener('change', () => {
     act(() => api('/api/settings', { threads: parseInt($('threads').value, 10) }), 'seterr');
   });
+  $('devsel').addEventListener('change', () => {
+    const device = parseInt($('devsel').value, 10);
+    if (!Number.isFinite(device)) return;
+    act(() => api('/api/settings', { device: device }), 'seterr');
+  });
   $('address').addEventListener('input', () => {
     clearTimeout(addrTimer);
     addrTimer = setTimeout(() => {
@@ -268,13 +291,15 @@
   async function tick() {
     if (!token) return;
     try {
-      if (!busy) render(await api('/api/state'));
+      if (busy) return;
+      const st = await api('/api/state');
+      if (!S && st.settings && st.settings.backend) hwTab = st.settings.backend;
+      render(st);
     } catch (e) { setBanner('Lost contact with the BBC Pool Miner program: ' + e.message, true); }
   }
   (async () => {
     if (!await redeem()) return;
     await tick();
-    if (S && S.settings.backend) hwTab = S.settings.backend;
     setInterval(tick, 1000);
   })();
 })();
