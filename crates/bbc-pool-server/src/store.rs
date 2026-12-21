@@ -87,6 +87,7 @@ impl Store {
                 ts INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS shares_ts ON shares(ts);
+            CREATE INDEX IF NOT EXISTS shares_addr_ts ON shares(address, ts);
             CREATE TABLE IF NOT EXISTS blocks (
                 block_id TEXT PRIMARY KEY,
                 height INTEGER NOT NULL,
@@ -182,6 +183,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         }
         Self::migrate_credits(conn)?;
+        Self::ensure_share_indexes(conn)?;
         Ok(())
     }
 
@@ -205,6 +207,15 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    fn ensure_share_indexes(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS shares_ts ON shares(ts);
+             CREATE INDEX IF NOT EXISTS shares_addr_ts ON shares(address, ts);",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Add `credits.block_id` when upgrading a 49c9485 database.
@@ -934,6 +945,92 @@ impl Store {
         Ok(())
     }
 
+    /// Workers seen at or after `since`.
+    pub fn active_workers(&self, since: u64) -> Result<u64, String> {
+        let c = self.lock()?;
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM workers WHERE last_seen >= ?1",
+                params![since as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n as u64)
+    }
+
+    /// Bounded miner lookup. Recent payouts are capped at `payout_limit`.
+    pub fn miner_lookup(
+        &self,
+        address: &str,
+        hashrate_since: u64,
+        active_since: u64,
+        payout_limit: u64,
+    ) -> Result<MinerLookup, String> {
+        let c = self.lock()?;
+        let worker = c
+            .query_row(
+                "SELECT last_seen, difficulty, shares FROM workers WHERE address=?1",
+                params![address],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (imm, pay, pend, paid) = Self::read_balance(&c, address)?;
+        let diff: i64 = c
+            .query_row(
+                "SELECT COALESCE(SUM(difficulty), 0) FROM shares WHERE address=?1 AND ts>=?2",
+                params![address, hashrate_since as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut stmt = c
+            .prepare(
+                "SELECT b.batch_id, b.txid, b.status, i.amount, b.created_at
+                 FROM payout_batch_items i
+                 JOIN payout_batches b ON b.batch_id = i.batch_id
+                 WHERE i.address=?1
+                 ORDER BY b.batch_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![address, payout_limit as i64], |r| {
+                Ok(PayoutRow {
+                    batch_id: r.get::<_, i64>(0)? as u64,
+                    txid: r.get::<_, Option<String>>(1)?,
+                    status: r.get::<_, String>(2)?,
+                    amount: r.get::<_, String>(3)?,
+                    created_at: r.get::<_, i64>(4)? as u64,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut payouts = Vec::new();
+        for row in rows {
+            payouts.push(row.map_err(|e| e.to_string())?);
+        }
+        let (last_seen, difficulty, shares) = worker.unwrap_or((0, 0, 0));
+        Ok(MinerLookup {
+            address: address.to_string(),
+            known: last_seen > 0 || imm > 0 || pay > 0 || pend > 0 || paid > 0,
+            active: last_seen >= active_since && last_seen > 0,
+            last_seen,
+            difficulty,
+            shares,
+            hashrate_hps: diff as u64,
+            immature: imm.to_string(),
+            payable: pay.to_string(),
+            pending: pend.to_string(),
+            paid: paid.to_string(),
+            payouts,
+        })
+    }
+
     /// Snapshot stats. `miner_limit` bounds the miners array.
     pub fn stats(&self, miner_limit: u64) -> Result<StoreStats, String> {
         let c = self.lock()?;
@@ -1074,6 +1171,50 @@ pub struct StoreStats {
     pub blocks: Vec<BlockRow>,
     /// Miners.
     pub miners: Vec<MinerRow>,
+}
+
+/// One payout row for miner lookup.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PayoutRow {
+    /// Batch id.
+    pub batch_id: u64,
+    /// Transaction id, if signed.
+    pub txid: Option<String>,
+    /// Batch status.
+    pub status: String,
+    /// Amount in base units.
+    pub amount: String,
+    /// Unix seconds.
+    pub created_at: u64,
+}
+
+/// Bounded miner lookup result.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MinerLookup {
+    /// Canonical address.
+    pub address: String,
+    /// Whether the pool has seen this miner.
+    pub known: bool,
+    /// Recently seen worker.
+    pub active: bool,
+    /// Last share / authorize time.
+    pub last_seen: u64,
+    /// Current vardiff difficulty.
+    pub difficulty: u64,
+    /// Lifetime accepted shares.
+    pub shares: u64,
+    /// Sum of share difficulties in the hashrate window (caller divides by seconds).
+    pub hashrate_hps: u64,
+    /// Immature balance.
+    pub immature: String,
+    /// Payable balance.
+    pub payable: String,
+    /// Pending payout balance.
+    pub pending: String,
+    /// Paid balance.
+    pub paid: String,
+    /// Recent payouts (bounded).
+    pub payouts: Vec<PayoutRow>,
 }
 
 #[cfg(test)]

@@ -1,12 +1,9 @@
 //! BBC pool server binary.
 
-use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
 use bbc_pool_server::config::Config;
+use bbc_pool_server::http;
 use bbc_pool_server::{Pool, listen_stratum, load_tls, poll_tip, run_payouts};
 use clap::Parser;
-use serde_json::Value;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,10 +76,7 @@ async fn run() -> Result<(), String> {
         }
     });
 
-    let app = Router::new()
-        .route("/stats", get(stats))
-        .route("/health", get(|| async { "ok" }))
-        .with_state(pool);
+    let app = http::router(pool);
     let addr: SocketAddr = stats_bind.parse().map_err(|e| format!("stats bind: {e}"))?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -91,11 +85,4 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-async fn stats(State(pool): State<Arc<Pool>>) -> Json<Value> {
-    match pool.stats_json() {
-        Ok(v) => Json(v),
-        Err(e) => Json(serde_json::json!({ "error": e })),
-    }
 }

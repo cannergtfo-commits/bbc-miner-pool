@@ -10,6 +10,7 @@
 )]
 
 pub mod config;
+pub mod http;
 pub mod keys;
 pub mod payout;
 pub mod pplns;
@@ -232,14 +233,39 @@ impl Pool {
         let diff = self.store.difficulty_since(since)?;
         // Share difficulty `d` targets `floor((2^256-1)/d)`, so expected hashes ≈ d.
         let hashrate = diff / window.max(1);
+        let active = self.store.active_workers(Self::now().saturating_sub(300))?;
         Ok(json!({
             "height": height,
             "hashrate_hps": hashrate,
             "workers": s.workers,
+            "active_workers": active,
             "shares": s.shares,
             "blocks": s.blocks,
             "miners": s.miners,
+            "pool_fee_percent": 0,
+            "payout_threshold": self.cfg.payout_threshold,
+            "stratum": "pool.blazarforce.net:3333",
+            "maturity_blocks": MATURITY_BLOCKS,
+            "status_badge": crate::http::STATUS_BADGE,
         }))
+    }
+
+    /// Bounded read-only miner lookup.
+    pub fn miner_json(&self, raw_address: &str) -> Result<Value, String> {
+        if raw_address.len() > 128 {
+            return Err("address too long".into());
+        }
+        let canonical = authorize_miner(raw_address, self.cfg.payout_contract.as_deref())?;
+        let window = 60u64;
+        let now = Self::now();
+        let mut row = self.store.miner_lookup(
+            &canonical,
+            now.saturating_sub(window),
+            now.saturating_sub(300),
+            20,
+        )?;
+        row.hashrate_hps /= window.max(1);
+        serde_json::to_value(row).map_err(|e| e.to_string())
     }
 
     /// Store handle for payouts.

@@ -23,6 +23,7 @@ The node RPC is loopback-only. `bbc_getWork` / `bbc_submitWork` require a local 
 - `crates/bbc-pool-cli` — deploy and payout transaction builder (dry-run by default)
 - `crates/bbc-pool-server` — Stratum pool, share validation, PPLNS, SQLite, stats HTTP
 - `crates/bbc-pool-miner` — thin Stratum miner with a CPU ProgPoW backend and a GPU backend trait
+- `crates/bbc-pool-miner-ui` — desktop pool-miner app (loopback web UI matching `bbc-miner-ui`)
 - `crates/bbc-pool-protocol` — shared Stratum messages, nonce partitioning, payout encoding
 - `vendor/` — `bbc-contract-sdk` and `bbc-contract-env` copied from the chain repo
 
@@ -111,7 +112,7 @@ The server:
 - validates mix/PoW before recording `(template, nonce)` and submits full-target solutions with `bbc_submitWork`
 - stores workers, shares, rounds/blocks, and PPLNS credits in SQLite
 - verifies each found block with `bbc_getBlock` before the 120-block maturity credit becomes payable; orphaned blocks are reversed and never paid from reserves
-- exposes read-only JSON at `GET /stats`
+- serves the public dashboard at `GET /` and read-only JSON at `GET /stats` and `GET /api/miner/<bbc1…>`
 
 Payouts default to dry-run (`dry_run_payouts = true`). Dry-run does not increment the persisted batch id. When a contract address and key file are configured, each batch is simulated with `bbc_simulate` and must report `ok` and `status == "success"`. Live payouts (`dry_run_payouts = false`) persist the in-flight batch (batch id, nonce, recipients, txid, signed tx) before `bbc_sendRawTransaction`, then reconcile that batch against `bbc_getReceipt` / `bbc_getTransaction` / the sender nonce before creating another. Balances move from payable to pending in one SQLite transaction and from pending to paid only after a successful receipt. Invalid recipients are quarantined so they cannot stall honest miners. Do not put seed material in the config file itself.
 
@@ -121,7 +122,19 @@ Payouts default to dry-run (`dry_run_payouts = true`). Dry-run does not incremen
 cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend cpu
 ```
 
-The miner authorizes with the payout address, mines only its assigned nonce partition, and submits shares. `--backend cuda` / `--backend opencl` select the GPU trait; this tree ships the trait and a stub so `bbc-miner-gpu` CUDA/OpenCL kernels can be plugged in without changing the Stratum client. TLS is enabled with `--tls --tls-ca pool.crt`.
+The miner authorizes with the payout address, mines only its assigned nonce partition, and submits shares. `--backend cuda` / `--backend opencl` select the GPU trait; this tree ships the trait and a stub so `bbc-miner-gpu` CUDA/OpenCL kernels can be plugged in without changing the Stratum client. TLS is enabled with `--tls` (optional `--tls-ca pool.crt` to pin a certificate).
+
+Desktop UI (same visual family as `bbc-miner-ui`):
+
+```sh
+cargo run -p bbc-pool-miner-ui -- --no-browser
+```
+
+The UI defaults to `pool.blazarforce.net:3333`, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console.
+
+## Dashboard
+
+`bbc-pool-server` serves a single-page dashboard at `/` with pool hashrate, active workers, height, 0% pool fee, payout threshold, recent blocks, and a miner lookup box. JSON remains bounded: `/stats` caps the miners array, and `/api/miner/<address>` returns one miner with at most 20 recent payouts.
 
 ## Tests
 

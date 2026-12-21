@@ -1,0 +1,596 @@
+//! Loopback web server for the pool miner UI.
+//!
+//! Binds `127.0.0.1` only. Host checks block DNS rebinding. A one-time launch nonce is
+//! exchanged for an in-memory session token. POSTs require JSON and a matching Origin.
+
+use crate::VERSION;
+use crate::settings::{self, Settings, SettingsPatch};
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bbc_pool_miner::{
+    MinerEvent, MinerSnapshot, SessionControl, Telemetry, clean_text, run_session,
+    validate_payout_address,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const APP_JS: &str = include_str!("../assets/app.js");
+const APP_CSS: &str = include_str!("../assets/app.css");
+const FAVICON: &str = include_str!("../assets/favicon.svg");
+
+const MAX_BODY: usize = 16 * 1024;
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Serve configuration.
+pub struct ServeConfig {
+    /// Listen port (`0` = random).
+    pub port: u16,
+    /// Data directory.
+    pub data: PathBuf,
+    /// Open the default browser.
+    pub open_browser: bool,
+}
+
+/// Constant-time byte comparison.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+fn host_ok(h: &HeaderMap, port: u16) -> bool {
+    let Some(v) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let v = v.to_ascii_lowercase();
+    v == format!("127.0.0.1:{port}") || v == format!("localhost:{port}")
+}
+
+fn origin_ok(h: &HeaderMap, port: u16) -> bool {
+    match h.get(header::ORIGIN) {
+        None => true,
+        Some(o) => o.to_str().is_ok_and(|o| {
+            o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")
+        }),
+    }
+}
+
+/// Request guard used by every route.
+pub fn check_request(
+    port: u16,
+    token: &str,
+    method: &Method,
+    path: &str,
+    h: &HeaderMap,
+) -> Result<(), StatusCode> {
+    if method != Method::GET && method != Method::POST {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if !host_ok(h, port) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !path.starts_with("/api/") {
+        return if method == Method::GET {
+            Ok(())
+        } else {
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        };
+    }
+    let is_session = *method == Method::POST && path == "/api/session";
+    if !is_session {
+        let given = h
+            .get("x-bbc-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if token.is_empty() || !ct_eq(given.as_bytes(), token.as_bytes()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    if !origin_ok(h, port) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(site) = h.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && site != "same-origin"
+        && site != "none"
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if method == Method::POST {
+        let ct = h
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !(ct == "application/json" || ct.starts_with("application/json;")) {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+    }
+    Ok(())
+}
+
+fn random_hex(n: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; n];
+    getrandom_fill(&mut buf)?;
+    Ok(hex_encode(&buf))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn getrandom_fill(buf: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    f.read_exact(buf).map_err(|e| e.to_string())
+}
+
+/// New 256-bit session token.
+pub fn new_token() -> Result<String, String> {
+    random_hex(32)
+}
+
+/// New 128-bit launch nonce.
+pub fn new_nonce() -> Result<String, String> {
+    random_hex(16)
+}
+
+struct LaunchNonce {
+    value: String,
+    expires: Instant,
+    used: bool,
+}
+
+struct Run {
+    control: Option<SessionControl>,
+    telemetry: Option<Telemetry>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Shared application state.
+#[derive(Clone)]
+pub struct App {
+    inner: Arc<AppInner>,
+}
+
+struct AppInner {
+    token: String,
+    port: u16,
+    data: PathBuf,
+    launch_nonce: Mutex<LaunchNonce>,
+    settings: Mutex<Settings>,
+    run: Mutex<Run>,
+    seq: Mutex<u64>,
+}
+
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl App {
+    /// Build an app for `port`.
+    pub fn new(port: u16, token: String, nonce: String, data: PathBuf) -> Self {
+        let settings = settings::load(&data.join("settings.json"));
+        Self {
+            inner: Arc::new(AppInner {
+                token,
+                port,
+                data,
+                launch_nonce: Mutex::new(LaunchNonce {
+                    value: nonce,
+                    expires: Instant::now() + Duration::from_secs(60),
+                    used: false,
+                }),
+                settings: Mutex::new(settings),
+                run: Mutex::new(Run {
+                    control: None,
+                    telemetry: None,
+                    join: None,
+                }),
+                seq: Mutex::new(0),
+            }),
+        }
+    }
+
+    fn cpu_cores() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(settings::MAX_THREADS)
+    }
+
+    fn snapshot_json(&self) -> Value {
+        let settings = lk(&self.inner.settings).clone();
+        let (miner, logs) = {
+            let run = lk(&self.inner.run);
+            if let Some(t) = &run.telemetry {
+                (t.snapshot(), t.logs())
+            } else {
+                (
+                    MinerSnapshot {
+                        state: "idle".into(),
+                        status: "Idle".into(),
+                        pool: settings.pool.clone(),
+                        tls: settings.tls,
+                        address: settings.address.clone(),
+                        worker: settings.worker.clone(),
+                        backend: settings.backend.clone(),
+                        threads: settings.threads,
+                        device: settings.device,
+                        ..MinerSnapshot::default()
+                    },
+                    Vec::new(),
+                )
+            }
+        };
+        let mut seq = lk(&self.inner.seq);
+        let log_json: Vec<Value> = logs
+            .into_iter()
+            .map(|e: MinerEvent| {
+                *seq = seq.saturating_add(1);
+                json!({
+                    "seq": *seq,
+                    "ts": e.ts,
+                    "level": e.level,
+                    "msg": clean_text(&e.msg, 240),
+                })
+            })
+            .collect();
+        let address_ok = settings.address_ok();
+        json!({
+            "version": VERSION,
+            "cpu_cores": Self::cpu_cores(),
+            "settings": {
+                "pool": settings.pool,
+                "tls": settings.tls,
+                "address": settings.address,
+                "address_ok": address_ok,
+                "address_error": if settings.address.is_empty() || address_ok {
+                    Value::Null
+                } else {
+                    json!("invalid bech32m payout address")
+                },
+                "worker": settings.worker,
+                "backend": settings.backend,
+                "threads": settings.threads,
+                "device": settings.device,
+            },
+            "miner": miner,
+            "logs": log_json,
+        })
+    }
+
+    fn start_mining(&self) -> Result<(), String> {
+        let settings = lk(&self.inner.settings).clone();
+        let cfg = settings.miner_config()?;
+        let mut run = lk(&self.inner.run);
+        if run.control.as_ref().is_some_and(|c| !c.stopped()) {
+            return Err("the miner is already running".into());
+        }
+        if let Some(j) = run.join.take() {
+            let _ = j.join();
+        }
+        let control = SessionControl::new();
+        let telemetry = Telemetry::new(&cfg);
+        let c = control.clone();
+        let t = telemetry.clone();
+        let join = std::thread::spawn(move || {
+            let _ = run_session(cfg, c, t);
+        });
+        run.control = Some(control);
+        run.telemetry = Some(telemetry);
+        run.join = Some(join);
+        Ok(())
+    }
+
+    fn stop_mining(&self) {
+        let mut run = lk(&self.inner.run);
+        if let Some(c) = &run.control {
+            c.stop();
+        }
+        if let Some(j) = run.join.take() {
+            let _ = j.join();
+        }
+        run.control = None;
+    }
+
+    async fn handle(&self, req: Request) -> Response {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let headers = req.headers().clone();
+        if let Err(status) =
+            check_request(self.inner.port, &self.inner.token, &method, &path, &headers)
+        {
+            return (status, "forbidden").into_response();
+        }
+        if method == Method::GET {
+            return self.handle_get(&path);
+        }
+        let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
+            Ok(b) => b,
+            Err(_) => {
+                return json_status(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error": "body too large"}),
+                );
+            }
+        };
+        self.handle_post(&path, &body)
+    }
+
+    fn handle_get(&self, path: &str) -> Response {
+        match path {
+            "/" | "/index.html" => asset("text/html; charset=utf-8", INDEX_HTML),
+            "/app.js" => asset("text/javascript; charset=utf-8", APP_JS),
+            "/app.css" => asset("text/css; charset=utf-8", APP_CSS),
+            "/favicon.svg" => asset("image/svg+xml", FAVICON),
+            "/api/state" => json_ok(self.snapshot_json()),
+            _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    }
+
+    fn handle_post(&self, path: &str, body: &[u8]) -> Response {
+        match path {
+            "/api/session" => self.session(body),
+            "/api/settings" => self.patch_settings(body),
+            "/api/validate-address" => self.validate_address(body),
+            "/api/mine/start" => match self.start_mining() {
+                Ok(()) => json_ok(self.snapshot_json()),
+                Err(e) => json_status(StatusCode::BAD_REQUEST, json!({"error": e})),
+            },
+            "/api/mine/stop" => {
+                self.stop_mining();
+                json_ok(self.snapshot_json())
+            }
+            _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    }
+
+    fn session(&self, body: &[u8]) -> Response {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SessionReq {
+            nonce: String,
+        }
+        let Ok(req) = serde_json::from_slice::<SessionReq>(body) else {
+            return json_status(StatusCode::BAD_REQUEST, json!({"error": "bad json"}));
+        };
+        let mut n = lk(&self.inner.launch_nonce);
+        if n.used || Instant::now() > n.expires || !ct_eq(req.nonce.as_bytes(), n.value.as_bytes())
+        {
+            return json_status(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "invalid or expired nonce"}),
+            );
+        }
+        n.used = true;
+        json_ok(json!({ "token": self.inner.token }))
+    }
+
+    fn patch_settings(&self, body: &[u8]) -> Response {
+        let Ok(patch) = serde_json::from_slice::<SettingsPatch>(body) else {
+            return json_status(StatusCode::BAD_REQUEST, json!({"error": "bad json"}));
+        };
+        {
+            let run = lk(&self.inner.run);
+            if run.control.as_ref().is_some_and(|c| !c.stopped()) {
+                return json_status(
+                    StatusCode::CONFLICT,
+                    json!({"error": "stop mining before changing settings"}),
+                );
+            }
+        }
+        let mut settings = lk(&self.inner.settings);
+        if let Err(e) = settings::apply_patch(&mut settings, &patch) {
+            return json_status(StatusCode::BAD_REQUEST, json!({"error": e}));
+        }
+        let _ = settings::save(&self.inner.data.join("settings.json"), &settings);
+        drop(settings);
+        json_ok(self.snapshot_json())
+    }
+
+    fn validate_address(&self, body: &[u8]) -> Response {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AddrReq {
+            address: String,
+        }
+        let Ok(req) = serde_json::from_slice::<AddrReq>(body) else {
+            return json_status(StatusCode::BAD_REQUEST, json!({"error": "bad json"}));
+        };
+        match validate_payout_address(&req.address) {
+            Ok(_) => json_ok(json!({ "ok": true })),
+            Err(e) => json_ok(json!({ "ok": false, "error": e })),
+        }
+    }
+}
+
+fn asset(ctype: &'static str, body: &'static str) -> Response {
+    let mut res = Response::new(Body::from(body));
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        ctype
+            .parse()
+            .unwrap_or(header::HeaderValue::from_static("text/plain")),
+    );
+    apply_security(h);
+    res
+}
+
+fn json_ok(v: Value) -> Response {
+    json_status(StatusCode::OK, v)
+}
+
+fn json_status(status: StatusCode, v: Value) -> Response {
+    let mut res = (status, axum::Json(v)).into_response();
+    apply_security(res.headers_mut());
+    res
+}
+
+fn apply_security(h: &mut HeaderMap) {
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        CSP.parse()
+            .unwrap_or(header::HeaderValue::from_static("default-src 'none'")),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+}
+
+/// Open `url` with the system's default handler.
+pub fn open_browser(url: &str) {
+    let r = if cfg!(windows) {
+        let rundll = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("rundll32.exe");
+        std::process::Command::new(rundll)
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if r.is_err() {
+        eprintln!("Could not open a browser. Open the address above yourself.");
+    }
+}
+
+/// Bind, print the one-time launch URL and serve until the process ends.
+pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
+    std::fs::create_dir_all(&cfg.data).map_err(|e| format!("data dir: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port))
+        .await
+        .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", cfg.port))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let token = new_token()?;
+    let nonce = new_nonce()?;
+    let app = App::new(port, token, nonce.clone(), cfg.data.clone());
+    let url = format!("http://127.0.0.1:{port}/#n={nonce}");
+    println!("BBC Pool Miner is running.");
+    println!("Open this one-time address within a minute (it expires after the first use):");
+    println!("{url}");
+    println!("Close this window or press Ctrl+C to quit (mining stops with it).");
+    if cfg.open_browser {
+        open_browser(&url);
+    }
+    let handler = app.clone();
+    let router = axum::Router::new().fallback(move |req: Request| {
+        let a = handler.clone();
+        async move { a.handle(req).await }
+    });
+    axum::serve(listener, router)
+        .await
+        .map_err(|e| e.to_string())?;
+    app.stop_mining();
+    Ok(())
+}
+
+/// Router for tests (token already minted, nonce unused).
+pub fn test_router(app: App) -> axum::Router {
+    axum::Router::new().fallback(move |req: Request| {
+        let a = app.clone();
+        async move { a.handle(req).await }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[test]
+    fn assets_are_embedded_and_xss_safe() {
+        for (name, s) in [("html", INDEX_HTML), ("js", APP_JS), ("css", APP_CSS)] {
+            assert!(!s.is_empty(), "{name}");
+            assert!(!s.contains("https://"), "{name}: remote url");
+        }
+        assert!(!INDEX_HTML.contains("<script>") && !INDEX_HTML.contains(" style="));
+        assert!(!INDEX_HTML.contains(" onclick="));
+        assert!(!APP_JS.contains("innerHTML") && !APP_JS.contains("eval("));
+        assert!(!APP_CSS.contains("url(http"));
+        assert!(INDEX_HTML.contains("pool.blazarforce.net:3333"));
+        assert!(INDEX_HTML.contains("Beta · AI security-reviewed, not yet independently audited."));
+    }
+
+    #[test]
+    fn host_and_token_guard() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "127.0.0.1:9".parse().unwrap());
+        assert!(check_request(9, "tok", &Method::GET, "/", &h).is_ok());
+        h.insert(header::HOST, "evil.example:9".parse().unwrap());
+        assert_eq!(
+            check_request(9, "tok", &Method::GET, "/", &h),
+            Err(StatusCode::FORBIDDEN)
+        );
+        h.insert(header::HOST, "127.0.0.1:9".parse().unwrap());
+        assert_eq!(
+            check_request(9, "tok", &Method::GET, "/api/state", &h),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        h.insert("x-bbc-token", "tok".parse().unwrap());
+        assert!(check_request(9, "tok", &Method::GET, "/api/state", &h).is_ok());
+    }
+
+    #[tokio::test]
+    async fn session_and_state_roundtrip() {
+        let app = App::new(
+            9,
+            "tokentokentoken".into(),
+            "abcdabcdabcdabcdabcdabcdabcdabcd".into(),
+            std::env::temp_dir().join(format!("bbc-pool-ui-{}", std::process::id())),
+        );
+        let router = test_router(app);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/session")
+            .header("host", "127.0.0.1:9")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"nonce":"abcdabcdabcdabcdabcdabcdabcdabcd"}"#,
+            ))
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["token"], "tokentokentoken");
+
+        let req = Request::builder()
+            .uri("/api/state")
+            .header("host", "127.0.0.1:9")
+            .header("x-bbc-token", "tokentokentoken")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["settings"]["pool"], "pool.blazarforce.net:3333");
+    }
+}

@@ -164,6 +164,9 @@ impl Config {
         if self.auth_timeout_secs == 0 || self.idle_timeout_secs == 0 {
             return Err("auth and idle timeouts must be at least 1 second".into());
         }
+        if self.stats_miner_limit == 0 || self.stats_miner_limit > 500 {
+            return Err("stats_miner_limit must be between 1 and 500".into());
+        }
         Ok(())
     }
 }

@@ -35,6 +35,9 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 bbc-crypto = { workspace = true, features = ["signing"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+http-body-util = "0.1"
+tokio = { workspace = true }
 
 [lints]
 workspace = true
