@@ -1,7 +1,8 @@
 //! BBC Stratum pool miner library: backends, session engine, and live telemetry.
 //!
 //! The CLI binary and the desktop pool-miner UI both drive [`engine::run_session`].
-//! GPU kernels from `bbc-miner-gpu` plug in through [`backend::MineBackend`].
+//! OpenCL ProgPoW 0.9.4 mining comes from `bbc-miner-gpu` (the same kernel generator the
+//! chain miner uses) through [`backend::MineBackend`].
 
 #![cfg_attr(
     test,
@@ -16,7 +17,10 @@ pub mod backend;
 pub mod engine;
 pub mod tls;
 
-pub use backend::{CpuBackend, GpuBackendStub, MineBackend, backend_from_name};
+pub use backend::{
+    CpuBackend, GpuInventory, MineBackend, backend_from_name, gpu_inventory, nonce_in_range,
+};
+pub use bbc_miner_gpu::host::{DLL_HARDEN_FAILED, harden_dll_search};
 pub use engine::Telemetry;
 pub use engine::{
     DEFAULT_BATCH, DEFAULT_POOL, MinerConfig, MinerEvent, MinerSnapshot, SessionControl,

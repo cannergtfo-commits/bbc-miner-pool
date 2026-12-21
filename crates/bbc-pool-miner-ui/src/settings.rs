@@ -4,6 +4,7 @@ use bbc_pool_miner::{
     DEFAULT_POOL, MinerConfig, engine::MAX_WORKER_LEN, sanitize_worker, validate_payout_address,
 };
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -79,11 +80,14 @@ impl Settings {
 /// An existing file is used as saved. A file that cannot be parsed falls back
 /// to [`Settings::default`], which stays on CPU.
 pub fn load(path: &Path) -> Settings {
+    load_with_opencl(path, !bbc_pool_miner::gpu_inventory().opencl.is_empty())
+}
+
+/// [`load`], with OpenCL detection supplied by the caller so startup probes once.
+pub fn load_with_opencl(path: &Path, opencl_gpu: bool) -> Settings {
     match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| Settings::default()),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            fresh_settings(crate::opencl::gpu_present())
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => fresh_settings(opencl_gpu),
         Err(_) => Settings::default(),
     }
 }
@@ -152,16 +156,35 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     std::fs::write(path, raw).map_err(|e| e.to_string())
 }
 
-/// Default data directory (`~/.bbc-pool-miner`).
+/// Settings directory from an environment lookup.
 ///
-/// Unix uses `HOME`. Windows uses `USERPROFILE` when `HOME` is unset, which
-/// is the usual case for a double-clicked `.bat` file.
-pub fn default_data_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    if home.is_empty() {
-        return None;
+/// On Windows (`windows == true`): `%APPDATA%\bbc-pool-miner`, or
+/// `%USERPROFILE%\AppData\Roaming\bbc-pool-miner` when `APPDATA` is unset.
+/// On Unix and macOS: `$XDG_DATA_HOME/bbc-pool-miner` when `XDG_DATA_HOME` is set,
+/// otherwise the historical `$HOME/.bbc-pool-miner`.
+pub fn data_dir_from_env(env: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
+    let get = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if windows {
+        get("APPDATA")
+            .or_else(|| get("USERPROFILE").map(|p| p.join("AppData").join("Roaming")))
+            .map(|p| p.join("bbc-pool-miner"))
+    } else if let Some(xdg) = get("XDG_DATA_HOME") {
+        Some(xdg.join("bbc-pool-miner"))
+    } else {
+        get("HOME").map(|p| p.join(".bbc-pool-miner"))
     }
-    Some(PathBuf::from(home).join(".bbc-pool-miner"))
+}
+
+/// Default data directory for this operating system.
+pub fn default_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        data_dir_from_env(&|k| std::env::var_os(k), true)
+    }
+    #[cfg(not(windows))]
+    {
+        data_dir_from_env(&|k| std::env::var_os(k), false)
+    }
 }
 
 /// Apply a partial settings update.
@@ -276,7 +299,7 @@ mod tests {
         let dir = scratch("missing");
         let path = dir.join("settings.json");
         let loaded = load(&path);
-        let expected = fresh_settings(crate::opencl::gpu_present());
+        let expected = fresh_settings(!bbc_pool_miner::gpu_inventory().opencl.is_empty());
         assert_eq!(loaded.pool, expected.pool);
         assert_eq!(loaded.backend, expected.backend);
         assert_eq!(loaded.device, expected.device);
@@ -320,16 +343,64 @@ mod tests {
         assert_eq!(loaded.pool, DEFAULT_POOL);
     }
 
-    #[test]
-    fn data_dir_uses_home_or_userprofile() {
-        if std::env::var_os("HOME").is_none() && std::env::var_os("USERPROFILE").is_none() {
-            assert!(default_data_dir().is_none());
-            return;
+    fn env<'a>(map: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |k| {
+            map.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| OsString::from(*v))
         }
-        let dir = default_data_dir().unwrap();
+    }
+
+    #[test]
+    fn windows_settings_dir_uses_appdata_then_userprofile() {
+        let appdata = data_dir_from_env(
+            &env(&[
+                ("APPDATA", r"D:\AppData\Roaming"),
+                ("USERPROFILE", r"C:\Users\miner"),
+            ]),
+            true,
+        )
+        .unwrap();
         assert_eq!(
-            dir.file_name().and_then(|s| s.to_str()),
-            Some(".bbc-pool-miner")
+            appdata,
+            PathBuf::from(r"D:\AppData\Roaming").join("bbc-pool-miner")
         );
+
+        let fallback =
+            data_dir_from_env(&env(&[("USERPROFILE", r"C:\Users\miner")]), true).unwrap();
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\Users\miner")
+                .join("AppData")
+                .join("Roaming")
+                .join("bbc-pool-miner")
+        );
+
+        let empty = data_dir_from_env(
+            &env(&[("APPDATA", ""), ("USERPROFILE", r"C:\Users\miner")]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(empty, fallback);
+        assert!(data_dir_from_env(&env(&[]), true).is_none());
+    }
+
+    #[test]
+    fn unix_settings_dir_keeps_home_and_honors_xdg() {
+        let home = data_dir_from_env(&env(&[("HOME", "/home/miner")]), false).unwrap();
+        assert_eq!(home, PathBuf::from("/home/miner/.bbc-pool-miner"));
+        let xdg = data_dir_from_env(
+            &env(&[
+                ("XDG_DATA_HOME", "/home/miner/.local/share"),
+                ("HOME", "/home/miner"),
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            xdg,
+            PathBuf::from("/home/miner/.local/share/bbc-pool-miner")
+        );
+        assert!(data_dir_from_env(&env(&[]), false).is_none());
     }
 }

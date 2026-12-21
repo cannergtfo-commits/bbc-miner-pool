@@ -137,22 +137,24 @@
 
   function renderHardware(st, running) {
     const s = st.settings;
+    const g = st.gpus || {};
+    const linked = { cpu: true, opencl: !!g.opencl_linked, cuda: !!g.cuda_linked };
     const tabs = ['cpu', 'cuda', 'opencl'];
-    const gpus = st.opencl_devices || [];
-    if (!tabs.includes(hwTab)) hwTab = gpus.length ? 'opencl' : 'cpu';
+    if (!tabs.includes(hwTab)) hwTab = (g.opencl && g.opencl.length) ? 'opencl' : 'cpu';
     const hw = $('hwseg');
     hw.replaceChildren();
     const labels = { cpu: 'CPU', cuda: 'GPU · NVIDIA (CUDA)', opencl: 'GPU · OpenCL' };
     tabs.forEach((t) => {
-      const locked = t === 'cuda' || (t === 'opencl' && gpus.length === 0);
+      const locked = !linked[t];
       const b = el('button', (hwTab === t ? 'sel ' : '') + (locked ? 'locked' : ''), (locked ? '🔒 ' : '') + labels[t]);
       b.disabled = running || locked;
-      if (t === 'cuda') b.title = 'CUDA kernels are not linked in this build.';
-      if (t === 'opencl' && locked) b.title = 'No OpenCL GPU was detected.';
+      if (locked) b.title = (g[t + '_error'] || 'This build does not include the ' + t + ' backend.');
       b.addEventListener('click', () => {
         if (locked || running) return;
         hwTab = t;
-        act(() => api('/api/settings', { backend: t }), 'seterr');
+        const patch = { backend: t };
+        if (t !== 'cpu') patch.device = s.device || 0;
+        act(() => api('/api/settings', patch), 'seterr');
       });
       hw.appendChild(b);
     });
@@ -166,26 +168,29 @@
     th.disabled = running;
     if (hwTab !== 'cpu') {
       const sel = $('devsel');
+      const list = g[hwTab] || [];
+      const err = (typeof g[hwTab + '_error'] === 'string') ? g[hwTab + '_error'] : '';
       sel.replaceChildren();
-      if (hwTab === 'opencl' && gpus.length) {
-        gpus.forEach((d) => {
-          const o = el('option', null, d.index + ': ' + d.name);
-          o.value = String(d.index);
+      if (!list.length) {
+        const o = el('option', null, err || 'No graphics card found');
+        o.value = '0';
+        sel.appendChild(o);
+        sel.disabled = true;
+      } else {
+        list.forEach((name, i) => {
+          const o = el('option', null, i + ': ' + name);
+          o.value = String(i);
           sel.appendChild(o);
         });
         if (document.activeElement !== sel) {
-          const wanted = String(s.device || 0);
-          sel.value = [...sel.options].some((o) => o.value === wanted) ? wanted : '0';
+          const want = String(s.device || 0);
+          sel.value = [...sel.options].some((o) => o.value === want) ? want : '0';
         }
         sel.disabled = running;
-        $('gpuhint').textContent = 'OpenCL GPU detected. Device 0 is selected. Switch to CPU to mine on the processor.';
-      } else {
-        const o = el('option', null, String(s.device) + ': bbc-miner-gpu (not linked)');
-        o.value = s.device;
-        sel.appendChild(o);
-        sel.disabled = true;
-        $('gpuhint').textContent = 'GPU kernels from bbc-miner-gpu plug in through the same backend trait as the CPU path. This build ships the trait and a stub.';
       }
+      $('gpuhint').textContent = list.length
+        ? 'OpenCL ProgPoW 0.9.4. The first job builds the epoch DAG (about 3 GB of GPU memory). One card at a time.'
+        : (err || 'Looking for graphics cards…');
     }
   }
 
@@ -218,7 +223,7 @@
   }
 
   function collectSettings() {
-    return {
+    const body = {
       pool: $('pool').value,
       tls: $('tls').checked,
       address: $('address').value,
@@ -226,6 +231,11 @@
       threads: parseInt($('threads').value, 10) || 1,
       backend: hwTab
     };
+    if (hwTab !== 'cpu') {
+      const v = parseInt($('devsel').value, 10);
+      body.device = Number.isFinite(v) ? v : 0;
+    }
+    return body;
   }
 
   $('startbtn').addEventListener('click', () => {
@@ -242,9 +252,9 @@
     act(() => api('/api/settings', { threads: parseInt($('threads').value, 10) }), 'seterr');
   });
   $('devsel').addEventListener('change', () => {
-    const device = parseInt($('devsel').value, 10);
-    if (!Number.isFinite(device)) return;
-    act(() => api('/api/settings', { device: device }), 'seterr');
+    const v = parseInt($('devsel').value, 10);
+    if (!Number.isFinite(v)) return;
+    act(() => api('/api/settings', { device: v }), 'seterr');
   });
   $('address').addEventListener('input', () => {
     clearTimeout(addrTimer);

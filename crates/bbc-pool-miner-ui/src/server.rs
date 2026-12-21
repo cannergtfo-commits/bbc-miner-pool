@@ -10,12 +10,13 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bbc_pool_miner::{
-    MinerEvent, MinerSnapshot, SessionControl, Telemetry, clean_text, run_session,
+    MinerEvent, MinerSnapshot, SessionControl, Telemetry, clean_text, gpu_inventory, run_session,
     validate_payout_address,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -129,9 +130,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn getrandom_fill(buf: &mut [u8]) -> Result<(), String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
-    f.read_exact(buf).map_err(|e| e.to_string())
+    getrandom::fill(buf).map_err(|e| format!("the system random generator failed: {e}"))
 }
 
 /// New 256-bit session token.
@@ -170,6 +169,7 @@ struct AppInner {
     settings: Mutex<Settings>,
     run: Mutex<Run>,
     seq: Mutex<u64>,
+    gpus: Mutex<Option<bbc_pool_miner::GpuInventory>>,
 }
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -179,7 +179,9 @@ fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl App {
     /// Build an app for `port`.
     pub fn new(port: u16, token: String, nonce: String, data: PathBuf) -> Self {
-        let settings = settings::load(&data.join("settings.json"));
+        let gpus = gpu_inventory();
+        let settings =
+            settings::load_with_opencl(&data.join("settings.json"), !gpus.opencl.is_empty());
         Self {
             inner: Arc::new(AppInner {
                 token,
@@ -197,8 +199,17 @@ impl App {
                     join: None,
                 }),
                 seq: Mutex::new(0),
+                gpus: Mutex::new(Some(gpus)),
             }),
         }
+    }
+
+    fn gpus(&self) -> bbc_pool_miner::GpuInventory {
+        let mut slot = lk(&self.inner.gpus);
+        if slot.is_none() {
+            *slot = Some(gpu_inventory());
+        }
+        slot.clone().unwrap_or_else(gpu_inventory)
     }
 
     fn cpu_cores() -> usize {
@@ -264,11 +275,8 @@ impl App {
                 "threads": settings.threads,
                 "device": settings.device,
             },
-            "opencl_devices": crate::opencl::devices()
-                .iter()
-                .map(|d| json!({ "index": d.index, "name": d.name }))
-                .collect::<Vec<_>>(),
             "miner": miner,
+            "gpus": serde_json::to_value(self.gpus()).unwrap_or_else(|_| json!({})),
             "logs": log_json,
         })
     }
@@ -461,22 +469,42 @@ fn apply_security(h: &mut HeaderMap) {
     );
 }
 
-/// Open `url` with the system's default handler.
-pub fn open_browser(url: &str) {
-    let r = if cfg!(windows) {
-        let rundll = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+/// Program and arguments that open `url` without a shell.
+///
+/// Windows uses `rundll32 url.dll,FileProtocolHandler` (not `cmd /C start`) so the URL is
+/// an argument, not a command line. macOS uses `open`. Other Unix uses `xdg-open`.
+pub fn browser_launch(
+    windows: bool,
+    macos: bool,
+    system_root: Option<&OsStr>,
+    url: &str,
+) -> (PathBuf, Vec<String>) {
+    if windows {
+        let rundll = system_root
+            .map(Path::new)
+            .unwrap_or_else(|| Path::new(r"C:\Windows"))
             .join("System32")
             .join("rundll32.exe");
-        std::process::Command::new(rundll)
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
+        (
+            rundll,
+            vec!["url.dll,FileProtocolHandler".into(), url.into()],
+        )
+    } else if macos {
+        (PathBuf::from("open"), vec![url.into()])
     } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
-    };
+        (PathBuf::from("xdg-open"), vec![url.into()])
+    }
+}
+
+/// Open `url` with the system's default handler.
+pub fn open_browser(url: &str) {
+    let (program, args) = browser_launch(
+        cfg!(windows),
+        cfg!(target_os = "macos"),
+        std::env::var_os("SystemRoot").as_deref(),
+        url,
+    );
+    let r = std::process::Command::new(program).args(args).spawn();
     if r.is_err() {
         eprintln!("Could not open a browser. Open the address above yourself.");
     }
@@ -544,6 +572,43 @@ mod tests {
     }
 
     #[test]
+    fn session_tokens_come_from_getrandom() {
+        let a = new_token().unwrap();
+        let b = new_token().unwrap();
+        assert_eq!(a.len(), 64, "{a}");
+        assert_eq!(b.len(), 64);
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        let nonce = new_nonce().unwrap();
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn windows_browser_launch_does_not_use_a_shell() {
+        let url = "http://127.0.0.1:9/#n=abc";
+        let (prog, args) = browser_launch(true, false, Some(OsStr::new(r"C:\Windows")), url);
+        assert!(prog.ends_with("rundll32.exe"), "{}", prog.display());
+        assert_eq!(
+            args,
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
+        );
+        let text = prog.to_string_lossy().to_ascii_lowercase();
+        assert!(!text.contains("cmd.exe"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("start"))
+        );
+        let (mac, mac_args) = browser_launch(false, true, None, url);
+        assert_eq!(mac, PathBuf::from("open"));
+        assert_eq!(mac_args, vec![url.to_string()]);
+        let (unix, unix_args) = browser_launch(false, false, None, url);
+        assert_eq!(unix, PathBuf::from("xdg-open"));
+        assert_eq!(unix_args, vec![url.to_string()]);
+    }
+
+    #[test]
     fn host_and_token_guard() {
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "127.0.0.1:9".parse().unwrap());
@@ -601,8 +666,10 @@ mod tests {
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["settings"]["pool"], "pool.blazarforce.net:3333");
         assert_eq!(v["settings"]["device"], 0);
-        let devices = v["opencl_devices"].as_array().unwrap();
-        if devices.is_empty() {
+        assert_eq!(v["gpus"]["opencl_linked"], true);
+        assert_eq!(v["gpus"]["cuda_linked"], false);
+        let opencl = v["gpus"]["opencl"].as_array().unwrap();
+        if opencl.is_empty() {
             assert_eq!(v["settings"]["backend"], "cpu");
         } else {
             assert_eq!(v["settings"]["backend"], "opencl");

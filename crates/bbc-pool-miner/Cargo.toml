@@ -1,6 +1,6 @@
 [package]
 name = "bbc-pool-miner"
-description = "Thin BBC pool miner: Stratum client, CPU ProgPoW backend, GPU backend trait"
+description = "Thin BBC pool miner: Stratum client, CPU ProgPoW backend, OpenCL GPU mining"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,8 +15,16 @@ path = "src/lib.rs"
 name = "bbc-pool-miner"
 path = "src/main.rs"
 
+[features]
+default = ["opencl"]
+# OpenCL ICD is loaded at runtime (`opencl3` `dynamic`). No vendor SDK headers.
+opencl = ["bbc-miner-gpu/opencl"]
+# Optional. Off by default; the CUDA driver is also loaded at runtime.
+cuda = ["bbc-miner-gpu/cuda"]
+
 [dependencies]
 bbc-crypto = { workspace = true }
+bbc-miner-gpu = { workspace = true }
 bbc-pool-protocol = { workspace = true }
 bbc-pow = { workspace = true }
 bbc-types = { workspace = true }
