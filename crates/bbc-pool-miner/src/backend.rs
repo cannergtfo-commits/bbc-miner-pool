@@ -1,0 +1,89 @@
+//! Mining backends. The CPU path is complete; GPU kernels plug in through [`MineBackend`].
+
+use bbc_crypto::Hash32;
+use bbc_pow::{PowAlgorithm, ProgPow094};
+use bbc_types::U256;
+
+/// One candidate nonce.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate {
+    /// Nonce.
+    pub nonce: u64,
+    /// Mix digest.
+    pub mix: Hash32,
+    /// Final hash integer.
+    pub value: U256,
+}
+
+/// Search a nonce range against a share/network target.
+pub trait MineBackend: Send {
+    /// Evaluate nonces in `[start, start+count)` and return those meeting `target`.
+    fn search(
+        &mut self,
+        preimage: &Hash32,
+        height: u64,
+        start: u64,
+        count: u64,
+        target: U256,
+    ) -> Result<Vec<Candidate>, String>;
+}
+
+/// CPU ProgPoW 0.9.4 backend (light cache only).
+pub struct CpuBackend {
+    algo: ProgPow094,
+}
+
+impl CpuBackend {
+    /// Mainnet ProgPoW verifier.
+    pub fn new() -> Result<Self, String> {
+        let params = bbc_types::params::ChainParams::mainnet();
+        let algo = ProgPow094::for_params(&params).map_err(|e| e.to_string())?;
+        Ok(Self { algo })
+    }
+}
+
+impl MineBackend for CpuBackend {
+    fn search(
+        &mut self,
+        preimage: &Hash32,
+        height: u64,
+        start: u64,
+        count: u64,
+        target: U256,
+    ) -> Result<Vec<Candidate>, String> {
+        let mut out = Vec::new();
+        let mut nonce = start;
+        for _ in 0..count {
+            let r = self
+                .algo
+                .evaluate(preimage, height, nonce)
+                .map_err(|e| e.to_string())?;
+            if r.value <= target {
+                out.push(Candidate {
+                    nonce,
+                    mix: r.mix_hash,
+                    value: r.value,
+                });
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+        Ok(out)
+    }
+}
+
+/// Placeholder GPU backend. Production pools wire CUDA/OpenCL kernels from
+/// `bbc-miner-gpu`; this build reports that the device backend is not linked.
+pub struct GpuBackendStub;
+
+impl MineBackend for GpuBackendStub {
+    fn search(
+        &mut self,
+        _preimage: &Hash32,
+        _height: u64,
+        _start: u64,
+        _count: u64,
+        _target: U256,
+    ) -> Result<Vec<Candidate>, String> {
+        Err("GPU backend is not linked in this build; use --backend cpu or plug in bbc-miner-gpu kernels".into())
+    }
+}

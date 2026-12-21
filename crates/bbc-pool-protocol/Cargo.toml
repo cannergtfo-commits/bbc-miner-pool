@@ -1,0 +1,22 @@
+[package]
+name = "bbc-pool-protocol"
+description = "Shared BBC pool Stratum messages, nonce partitioning, payout encoding, and share targets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bbc-crypto = { workspace = true }
+bbc-types = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

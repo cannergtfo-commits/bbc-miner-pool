@@ -1,3 +1,132 @@
-# New repo
+# BBC mining pool (beta mainnet)
 
-This repo was created by a Cursor cloud agent.
+Greenfield Rust workspace for a Blazar Bot Chain (BBC) mining pool aimed at **beta mainnet**. It does not include a regtest harness and it never ships keys.
+
+Verified network facts this code targets:
+
+| | |
+|---|---|
+| chain id | `0xBBC00001` |
+| genesis id | `738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd` |
+| block time | 30 s, per-block ASERT |
+| PoW | ProgPoW 0.9.4 (`progpow-0.9.4-bbc`, epoch 15,000) |
+| addresses | bech32m `bbc1…` |
+| maturity / confirmations | 120 blocks |
+| node RPC | loopback `http://127.0.0.1:8645/rpc` |
+| new heads | SSE `GET /v1/events` |
+
+The node RPC is loopback-only. `bbc_getWork` / `bbc_submitWork` require a local node with writes enabled. There is no extra-nonce field in the BBC header; this pool partitions the 64-bit nonce instead (upper 24 bits per worker, lower 40 bits searched by the worker).
+
+## Layout
+
+- `contracts/pool-payout` — adminless, storage-free batch payout contract (`distribute`, `version`)
+- `crates/bbc-pool-cli` — deploy and payout transaction builder (dry-run by default)
+- `crates/bbc-pool-server` — Stratum pool, share validation, PPLNS, SQLite, stats HTTP
+- `crates/bbc-pool-miner` — thin Stratum miner with a CPU ProgPoW backend and a GPU backend trait
+- `crates/bbc-pool-protocol` — shared Stratum messages, nonce partitioning, payout encoding
+- `vendor/` — `bbc-contract-sdk` and `bbc-contract-env` copied from the chain repo
+
+## Beta-mainnet node
+
+Run your own `bbc-node` on mainnet and keep RPC on loopback. Confirm:
+
+```sh
+curl -s http://127.0.0.1:8645/rpc -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo","params":{}}'
+```
+
+`chain_id` must be `3149922305` (`0xBBC00001`) and `genesis_id` must match the pin above. Enable `rpc_allow_writes` only on the machine that submits blocks and transactions.
+
+## Contract build and hash verification
+
+Toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.1, `wasm32v1-none`).
+
+```sh
+scripts/build-contract.sh
+```
+
+The script unsets `RUSTFLAGS`, builds release wasm twice, checks byte reproducibility, requires a declared memory maximum of at most 64 pages (`--max-memory=4194304` in both `.cargo/config.toml` and `build.rs`, plus `-zstack-size=65536`), and prints:
+
+- Wasm byte size
+- SHA-256 of the module
+- BBC code hash `SHA3-256(0x14 ‖ "BBC/v1/contract-code" ‖ wasm)`
+
+A clean tree at this revision produces:
+
+- `wasm_bytes=7190`
+- `sha256=925da35511c3f3917cd4dd8bab9c0a6ce65d0d1c50bb9be197460c423ea2c43c`
+- `bbc_code_hash=833077c038d5368741208806bfdeec451714e74c7db418d7270189c1ceff8d84`
+- declared memory maximum 64 pages
+
+`distribute` arguments are `batch_id u64 LE` followed by packed `(recipient [32], amount u128 LE)` records. The list must be non-empty, amounts non-zero, addresses neither zero nor the contract itself, the checked sum must equal the attached value, and there must be no trailing bytes. A successful call emits `PayoutBatch`.
+
+## Deploy flow
+
+Keys are read from a file only (32 raw bytes or 64 hex digits). The CLI defaults to dry-run: it fetches `bbc_chainInfo`, `bbc_getAccount`, and `bbc_estimateFee`, builds and signs the transaction, then calls `bbc_simulate` and requires `ok == true` and `status == "success"`. It prints gas used and `storage_deposit_needed`. Pass `--broadcast` to call `bbc_sendRawTransaction`.
+
+```sh
+# print the bbc1 address for a local seed file
+cargo run -p bbc-pool-cli -- --key-file keys/pool.seed address
+
+# dry-run deploy
+cargo run -p bbc-pool-cli -- --key-file keys/pool.seed deploy \
+  --wasm contracts/pool-payout/fixtures/pool_payout.wasm \
+  --salt 0000000000000000000000000000000000000000000000000000000000000001
+
+# live deploy (only after you have reviewed the simulation)
+cargo run -p bbc-pool-cli -- --key-file keys/pool.seed --broadcast deploy \
+  --wasm contracts/pool-payout/fixtures/pool_payout.wasm \
+  --salt 0000000000000000000000000000000000000000000000000000000000000001
+```
+
+The contract address is `H("BBC/v1/contract-address", deployer ‖ salt ‖ code_hash)`. After inclusion, `bbc_getAccount` on that address should return the same code hash.
+
+Payouts use the same dry-run / `--broadcast` split:
+
+```sh
+cargo run -p bbc-pool-cli -- --key-file keys/pool.seed payout \
+  --contract bbc1… --batch-id 1 --payouts payouts.json
+```
+
+`payouts.json` is `[{"address":"bbc1…","amount":"<base units>"}]`. One transaction holds at most 1,365 recipients.
+
+This repository does not broadcast mainnet transactions on its own and does not include real keys.
+
+## Pool server
+
+```sh
+cp pool.toml.example pool.toml
+# set payout_address to the pool's bbc1 account
+cargo run -p bbc-pool-server -- --config pool.toml
+```
+
+The server:
+
+- follows SSE `GET /v1/events` and falls back to polling `bbc_chainInfo`
+- calls `bbc_getWork` only when the tip moves, so the node's 64-template cache is not thrashed
+- speaks Stratum-v1 as newline-delimited JSON-RPC over TCP, or TLS when `tls_cert` and `tls_key` are set (`mining.subscribe`, `mining.authorize`, `mining.notify`, `mining.set_difficulty`, `mining.submit`)
+- validates `bbc1…` payout addresses on authorize
+- checks shares with `bbc-pow` (ProgPoW light cache only; the pool never builds the ~3 GiB DAG)
+- deduplicates `(template, nonce)` and submits full-target solutions with `bbc_submitWork`
+- stores workers, shares, rounds/blocks, and PPLNS credits in SQLite
+- waits 120 blocks before marking balances payable
+- exposes read-only JSON at `GET /stats`
+
+Payouts default to dry-run (`dry_run_payouts = true`). When a contract address and key file are configured, each batch is simulated with `bbc_simulate` and must report `ok` and `status == "success"`. Live payouts (`dry_run_payouts = false`) broadcast only after that simulation succeeds, then wait for a successful receipt before marking balances paid. Do not put seed material in the config file itself.
+
+## Miner
+
+```sh
+cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend cpu
+```
+
+The miner authorizes with the payout address, mines only its assigned nonce partition, and submits shares. `--backend cuda` / `--backend opencl` select the GPU trait; this tree ships the trait and a stub so `bbc-miner-gpu` CUDA/OpenCL kernels can be plugged in without changing the Stratum client. TLS is enabled with `--tls --tls-ca pool.crt`.
+
+## Tests
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+scripts/build-contract.sh
+```

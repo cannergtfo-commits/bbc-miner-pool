@@ -1,0 +1,26 @@
+[package]
+name = "bbc-contract-sdk"
+description = "Vendored Blazar Bot Chain contract SDK (no_std, zero-unsafe ABI, codec, mock host)"
+version = "0.1.0-beta.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+mock = []
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"

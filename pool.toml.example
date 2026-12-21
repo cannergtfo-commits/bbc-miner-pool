@@ -1,0 +1,17 @@
+# Example pool server config. Copy to pool.toml and edit.
+rpc_url = "http://127.0.0.1:8645/rpc"
+events_url = "http://127.0.0.1:8645/v1/events"
+payout_address = "bbc1REPLACE_WITH_POOL_ADDRESS"
+stratum_bind = "0.0.0.0:3333"
+stats_bind = "127.0.0.1:8080"
+db_path = "pool.sqlite"
+payout_threshold = "1000000000000000"
+dry_run_payouts = true
+start_difficulty = 1
+vardiff_shares_per_min = 12
+pplns_window = 2000
+poll_ms = 2000
+# tls_cert = "pool.crt"
+# tls_key = "pool.key"
+# payout_contract = "bbc1REPLACE_WITH_CONTRACT"
+# payout_key_file = "keys/pool.seed"

@@ -1,0 +1,10 @@
+# Declared max memory is mandatory on BBC (VM rejects modules without a maximum).
+# 4 MiB = 64 pages. Stack is capped at 64 KiB. The reproducible build script unsets
+# RUSTFLAGS so these file-based flags are the only ones that apply.
+[target.wasm32v1-none]
+rustflags = [
+    "-C",
+    "link-arg=--max-memory=4194304",
+    "-C",
+    "link-arg=-zstack-size=65536",
+]

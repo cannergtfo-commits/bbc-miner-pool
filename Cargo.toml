@@ -1,0 +1,79 @@
+[workspace]
+resolver = "3"
+members = [
+    "contracts/pool-payout",
+    "crates/bbc-pool-protocol",
+    "crates/bbc-pool-cli",
+    "crates/bbc-pool-server",
+    "crates/bbc-pool-miner",
+    "vendor/bbc-contract-sdk",
+    "vendor/bbc-contract-env",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+bbc-pool-protocol = { path = "crates/bbc-pool-protocol" }
+bbc-contract-sdk = { path = "vendor/bbc-contract-sdk" }
+bbc-contract-env = { path = "vendor/bbc-contract-env" }
+
+# Chain crates, pinned to the inspected blazar-bot-chain commit.
+bbc-crypto = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
+bbc-types = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
+bbc-pow = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
+bbc-sdk = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
+bbc-vm = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
+
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+hex = { version = "0.4", default-features = false, features = ["std"] }
+thiserror = { version = "2", default-features = false }
+proptest = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "signal"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+toml = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+overflow-checks = true
+
+# ProgPoW light-cache generation is too slow unoptimised.
+[profile.dev.package.bbc-pow]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+
+# Contract wasm: size-optimised with overflow checks.
+[profile.release.package.pool-payout]
+opt-level = "z"
+codegen-units = 1
+debug = false
+strip = true
+overflow-checks = true

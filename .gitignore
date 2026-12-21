@@ -1,0 +1,16 @@
+/target
+**/target
+*.profraw
+.env
+.env.*
+*.key
+*.keystore
+*.seed
+*.pem
+wallet*/
+keys/
+/data
+/pool-data
+*.sqlite
+*.sqlite-journal
+.DS_Store

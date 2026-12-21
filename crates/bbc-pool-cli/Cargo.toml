@@ -1,0 +1,27 @@
+[package]
+name = "bbc-pool-cli"
+description = "Beta-mainnet deploy and payout CLI for the BBC pool contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bbc-pool-cli"
+path = "src/main.rs"
+
+[dependencies]
+bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-pool-protocol = { workspace = true }
+bbc-sdk = { workspace = true }
+bbc-types = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+bbc-crypto = { workspace = true, features = ["signing"] }
+
+[lints]
+workspace = true
