@@ -199,7 +199,24 @@ dependencies = [
  "hex",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "serde_json",
+ "webpki-roots",
+]
+
+[[package]]
+name = "bbc-pool-miner-ui"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bbc-crypto",
+ "bbc-pool-miner",
+ "bbc-pool-protocol",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -227,6 +244,7 @@ dependencies = [
  "bbc-types",
  "clap",
  "hex",
+ "http-body-util",
  "rusqlite",
  "rustls",
  "rustls-pemfile",
@@ -234,6 +252,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "tower",
  "zeroize",
 ]
 
@@ -303,7 +322,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2026,6 +2045,15 @@ checksum = "4abf1132c1fdf747d56bbc1bb52152400c70f336870f968b85e89ea422198ae3"
 dependencies = [
  "bitflags",
  "indexmap",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

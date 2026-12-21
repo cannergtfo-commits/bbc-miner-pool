@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BBC Pool Miner</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/favicon.svg" alt="" width="34" height="34">
+    <div><b>BBC Pool Miner</b><small>Blazar Bot Chain</small></div>
+  </div>
+  <div class="top-right">
+    <span id="netpill" class="pill">beta mainnet</span>
+    <span id="poolpill" class="pill"><i class="dot"></i><span id="poolpilltext">pool</span></span>
+    <span id="ver" class="muted"></span>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <section class="card hero">
+    <div class="hero-left">
+      <div class="label">Hashrate</div>
+      <div class="big" id="hashrate">0 H/s</div>
+      <canvas id="spark" width="560" height="90"></canvas>
+      <div class="status-line"><span id="statusdot" class="dot"></span><span id="statustext">Idle</span></div>
+    </div>
+    <div class="hero-right">
+      <button id="startbtn" class="btn primary xl">Start mining</button>
+      <button id="stopbtn" class="btn xl stop hidden">Stop mining</button>
+      <div id="starthint" class="hint"></div>
+    </div>
+  </section>
+
+  <section class="grid stats">
+    <div class="card stat"><div class="label">Accepted</div><div class="val ok" id="s-accepted">0</div></div>
+    <div class="card stat"><div class="label">Rejected</div><div class="val bad" id="s-rejected">0</div></div>
+    <div class="card stat"><div class="label">Stale</div><div class="val warn" id="s-stale">0</div></div>
+    <div class="card stat"><div class="label">Vardiff</div><div class="val" id="s-diff">–</div><div class="sub">current share difficulty</div></div>
+    <div class="card stat"><div class="label">Block / job</div><div class="val" id="s-height">–</div><div class="sub" id="s-job">no job yet</div></div>
+    <div class="card stat"><div class="label">Uptime</div><div class="val" id="s-uptime">–</div></div>
+  </section>
+
+  <section class="grid two">
+    <div class="card">
+      <h2>Pool</h2>
+      <div class="label">Pool address</div>
+      <input id="pool" type="text" spellcheck="false" autocomplete="off" placeholder="pool.blazarforce.net:3333">
+      <label class="toggle"><input type="checkbox" id="tls"> Use TLS</label>
+      <div class="hint">Default endpoint is pool.blazarforce.net:3333. TLS uses the public certificate store unless a CA file is configured.</div>
+
+      <div class="label sp">Payout address</div>
+      <input id="address" type="text" spellcheck="false" autocomplete="off" placeholder="bbc1…">
+      <div id="addrhint" class="hint">Paste a mainnet bbc1… address. Validation is live bech32m.</div>
+
+      <div class="label sp">Worker name</div>
+      <input id="worker" type="text" spellcheck="false" autocomplete="off" placeholder="cpu0">
+      <div id="seterr" class="err"></div>
+      <button class="btn" id="applybtn">Save settings</button>
+    </div>
+
+    <div class="card">
+      <h2>Hardware</h2>
+      <div class="label">Device</div>
+      <div class="seg" id="hwseg"></div>
+      <div id="cpuopts">
+        <div class="row"><input type="range" id="threads" min="1" max="8" value="1"><span id="threadsval" class="mono"></span></div>
+        <div class="hint">CPU threads share the assigned nonce partition. Fewer threads keep your PC responsive.</div>
+      </div>
+      <div id="gpuopts" class="hidden">
+        <select id="devsel"></select>
+        <div class="hint" id="gpuhint">GPU kernels from bbc-miner-gpu plug in through the same backend trait as the CPU path. This build ships the trait and a stub.</div>
+      </div>
+      <div class="label sp">Connection</div>
+      <div class="hint" id="connhint">Idle</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Log</h2>
+    <div id="log" class="log" aria-live="polite"></div>
+  </section>
+</main>
+
+<footer>No telemetry. This page only talks to the program on your own PC, and the miner only talks to the pool you chose. Beta · AI security-reviewed, not yet independently audited.</footer>
+<script src="/app.js"></script>
+</body>
+</html>

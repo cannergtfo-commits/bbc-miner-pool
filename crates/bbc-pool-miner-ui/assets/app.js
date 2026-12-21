@@ -1,0 +1,280 @@
+'use strict';
+(function () {
+  let token = '';
+  const hash = location.hash.slice(1);
+  try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
+  const launchNonce = hash.startsWith('n=') ? hash.slice(2) : '';
+  const $ = (id) => document.getElementById(id);
+  const DEFAULT_POOL = 'pool.blazarforce.net:3333';
+  let S = null;
+  let busy = false;
+  let hist = [];
+  let hwTab = 'cpu';
+  let lastLogSeq = -1;
+  let addrTimer = 0;
+  let liveAddrOk = false;
+  let liveAddrMsg = '';
+
+  async function api(path, body) {
+    const opt = { headers: { 'X-BBC-Token': token } };
+    if (body !== undefined) {
+      opt.method = 'POST';
+      opt.headers['Content-Type'] = 'application/json';
+      opt.body = JSON.stringify(body);
+    }
+    const r = await fetch(path, opt);
+    let j = {};
+    try { j = await r.json(); } catch (e) { /* not json */ }
+    if (!r.ok) throw new Error(j.error || ('Request failed (' + r.status + ')'));
+    return j;
+  }
+
+  const fmtRate = (h) => {
+    const u = ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s'];
+    let i = 0;
+    while (h >= 1000 && i < u.length - 1) { h /= 1000; i++; }
+    return (i === 0 ? Math.round(h).toString() : h.toFixed(h >= 100 ? 0 : 2)) + ' ' + u[i];
+  };
+  const fmtTime = (s) => {
+    s = Math.floor(s);
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+    return (h ? h + 'h ' : '') + (h || m ? m + 'm ' : '') + x + 's';
+  };
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  };
+
+  function drawSpark() {
+    const c = $('spark'), g = c.getContext('2d');
+    g.clearRect(0, 0, c.width, c.height);
+    if (hist.length < 2) return;
+    const max = Math.max(...hist, 1) * 1.15;
+    const step = c.width / 89;
+    const y = (v) => c.height - 6 - (v / max) * (c.height - 14);
+    const grad = g.createLinearGradient(0, 0, c.width, 0);
+    grad.addColorStop(0, '#7c5cff'); grad.addColorStop(1, '#19d3ff');
+    g.beginPath();
+    hist.forEach((v, i) => { const x = (90 - hist.length + i) * step; i ? g.lineTo(x, y(v)) : g.moveTo(x, y(v)); });
+    g.strokeStyle = grad; g.lineWidth = 2.5; g.lineJoin = 'round'; g.stroke();
+    g.lineTo(c.width, c.height); g.lineTo((90 - hist.length) * step, c.height); g.closePath();
+    g.fillStyle = 'rgba(124,92,255,.14)'; g.fill();
+  }
+
+  function setBanner(text, bad) {
+    const b = $('banner');
+    if (!text) { b.classList.add('hidden'); return; }
+    b.textContent = text; b.className = 'banner' + (bad ? ' bad' : '');
+  }
+
+  function render(st) {
+    S = st;
+    const s = st.settings, m = st.miner;
+    const running = m.state === 'mining' || m.state === 'connecting';
+    $('ver').textContent = 'v' + st.version;
+    $('netpill').textContent = 'beta mainnet';
+
+    const np = $('poolpill').querySelector('.dot');
+    np.className = 'dot ' + (m.state === 'mining' ? 'run' : (m.state === 'error' ? 'off' : ''));
+    $('poolpilltext').textContent = m.state === 'mining' ? 'pool · mining' : (m.status || 'pool');
+
+    if (m.state === 'error' && m.last_error) setBanner(m.last_error, true);
+    else setBanner('');
+
+    $('hashrate').textContent = running ? (m.hashrate > 0 ? fmtRate(m.hashrate) : 'Measuring…') : '0 H/s';
+    const sd = $('statusdot');
+    sd.className = 'dot ' + (m.state === 'mining' ? 'run' : (m.state === 'error' ? 'off' : ''));
+    $('statustext').textContent = m.status || (running ? 'Mining' : 'Idle');
+    if (running) { hist.push(m.hashrate || 0); if (hist.length > 90) hist.shift(); } else if (hist.length) { hist = []; }
+    drawSpark();
+
+    $('startbtn').classList.toggle('hidden', running);
+    $('stopbtn').classList.toggle('hidden', !running);
+    const typed = ($('address').value || '').trim();
+    const addrReady = liveAddrOk || (!typed && s.address_ok) || (typed === (s.address || '') && s.address_ok);
+    $('startbtn').disabled = busy || !addrReady;
+    $('starthint').textContent = !addrReady && !running ? 'Enter a valid bbc1… payout address first.' : '';
+
+    $('s-accepted').textContent = m.accepted;
+    $('s-rejected').textContent = m.rejected;
+    $('s-stale').textContent = m.stale;
+    $('s-diff').textContent = m.difficulty ? String(m.difficulty) : '–';
+    $('s-height').textContent = m.height != null ? String(m.height) : '–';
+    $('s-job').textContent = m.job_id ? ('job ' + m.job_id) : 'no job yet';
+    $('s-uptime').textContent = running ? fmtTime(m.uptime_secs || 0) : '–';
+    $('connhint').textContent = m.status || 'Idle';
+
+    if (document.activeElement !== $('pool')) $('pool').value = s.pool || DEFAULT_POOL;
+    if (document.activeElement !== $('address')) $('address').value = s.address || '';
+    if (document.activeElement !== $('worker')) $('worker').value = s.worker || 'cpu0';
+    $('tls').checked = !!s.tls;
+    $('tls').disabled = running;
+    $('pool').disabled = running;
+    $('address').disabled = running;
+    $('worker').disabled = running;
+    $('applybtn').disabled = running;
+
+    const hint = $('addrhint');
+    if (typed && typed !== (s.address || '')) {
+      hint.textContent = liveAddrMsg || 'Checking address…';
+      hint.className = 'hint' + (liveAddrOk ? ' addr-ok' : (liveAddrMsg ? ' addr-bad' : ''));
+    } else if (!s.address && !typed) {
+      hint.textContent = 'Paste a mainnet bbc1… address. Validation is live bech32m.';
+      hint.className = 'hint';
+    } else if (s.address_ok || liveAddrOk) {
+      hint.textContent = 'Valid bech32m payout address.';
+      hint.className = 'hint addr-ok';
+    } else {
+      hint.textContent = s.address_error || liveAddrMsg || 'Invalid bech32m address.';
+      hint.className = 'hint addr-bad';
+    }
+
+    renderHardware(st, running);
+    renderLog(st.logs || []);
+  }
+
+  function renderHardware(st, running) {
+    const s = st.settings;
+    const tabs = ['cpu', 'cuda', 'opencl'];
+    if (!tabs.includes(hwTab)) hwTab = 'cpu';
+    const hw = $('hwseg');
+    hw.replaceChildren();
+    const labels = { cpu: 'CPU', cuda: 'GPU · NVIDIA (CUDA)', opencl: 'GPU · OpenCL' };
+    tabs.forEach((t) => {
+      const locked = t !== 'cpu';
+      const b = el('button', (hwTab === t ? 'sel ' : '') + (locked ? 'locked' : ''), (locked ? '🔒 ' : '') + labels[t]);
+      b.disabled = running;
+      if (locked) b.title = 'GPU kernels from bbc-miner-gpu plug in here. This build ships the stub.';
+      b.addEventListener('click', () => {
+        hwTab = t;
+        act(() => api('/api/settings', { backend: t }), 'seterr');
+      });
+      hw.appendChild(b);
+    });
+    $('cpuopts').classList.toggle('hidden', hwTab !== 'cpu');
+    $('gpuopts').classList.toggle('hidden', hwTab === 'cpu');
+    const th = $('threads');
+    th.max = st.cpu_cores;
+    const cur_t = s.threads || 1;
+    if (document.activeElement !== th) th.value = cur_t;
+    $('threadsval').textContent = th.value + ' of ' + st.cpu_cores + ' threads';
+    th.disabled = running;
+    if (hwTab !== 'cpu') {
+      const sel = $('devsel');
+      sel.replaceChildren();
+      const o = el('option', null, String(s.device) + ': bbc-miner-gpu (not linked)');
+      o.value = s.device;
+      sel.appendChild(o);
+      sel.disabled = true;
+    }
+  }
+
+  function renderLog(lines) {
+    if (!lines.length) return;
+    const last = lines[lines.length - 1].seq;
+    if (last === lastLogSeq) return;
+    lastLogSeq = last;
+    const box = $('log');
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    box.replaceChildren();
+    lines.forEach((l) => {
+      const d = el('div', 'l-' + l.level);
+      const t = new Date((l.ts || 0) * 1000);
+      d.appendChild(el('span', 't', t.toLocaleTimeString()));
+      d.appendChild(document.createTextNode(l.msg || ''));
+      box.appendChild(d);
+    });
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  async function act(fn, errId, after) {
+    if (busy) return;
+    busy = true;
+    $(errId).textContent = '';
+    try { const st = await fn(); if (after) after(); if (st && st.settings) render(st); }
+    catch (e) { $(errId).textContent = e.message; }
+    busy = false;
+    if (S) render(S);
+  }
+
+  function collectSettings() {
+    return {
+      pool: $('pool').value,
+      tls: $('tls').checked,
+      address: $('address').value,
+      worker: $('worker').value,
+      threads: parseInt($('threads').value, 10) || 1,
+      backend: hwTab
+    };
+  }
+
+  $('startbtn').addEventListener('click', () => {
+    act(() => api('/api/settings', collectSettings()).then(() => api('/api/mine/start', {})).then(() => api('/api/state')), 'starthint');
+  });
+  $('stopbtn').addEventListener('click', () => {
+    act(() => api('/api/mine/stop', {}).then(() => api('/api/state')), 'starthint');
+  });
+  $('applybtn').addEventListener('click', () => act(() => api('/api/settings', collectSettings()), 'seterr'));
+  $('threads').addEventListener('input', () => {
+    $('threadsval').textContent = $('threads').value + ' of ' + (S ? S.cpu_cores : '') + ' threads';
+  });
+  $('threads').addEventListener('change', () => {
+    act(() => api('/api/settings', { threads: parseInt($('threads').value, 10) }), 'seterr');
+  });
+  $('address').addEventListener('input', () => {
+    clearTimeout(addrTimer);
+    addrTimer = setTimeout(() => {
+      api('/api/validate-address', { address: $('address').value }).then((r) => {
+        liveAddrOk = !!r.ok;
+        liveAddrMsg = r.ok ? 'Valid bech32m payout address.' : (r.error || 'Invalid bech32m address.');
+        if (S) render(S);
+        else {
+          const hint = $('addrhint');
+          hint.textContent = liveAddrMsg;
+          hint.className = 'hint' + (liveAddrOk ? ' addr-ok' : ' addr-bad');
+        }
+      }).catch((e) => {
+        liveAddrOk = false;
+        liveAddrMsg = e.message;
+        $('addrhint').textContent = e.message;
+        $('addrhint').className = 'hint addr-bad';
+      });
+    }, 200);
+  });
+
+  async function redeem() {
+    if (!launchNonce) {
+      setBanner('Open the one-time address printed by the BBC Pool Miner program (it is valid for about a minute).', true);
+      return false;
+    }
+    try {
+      const r = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nonce: launchNonce })
+      });
+      let j = {};
+      try { j = await r.json(); } catch (e) { /* not json */ }
+      if (!r.ok || !j.token) throw new Error(j.error || ('Request failed (' + r.status + ')'));
+      token = j.token;
+      return true;
+    } catch (e) {
+      setBanner('Could not start the session: ' + e.message + ' Open a fresh address from the program.', true);
+      return false;
+    }
+  }
+  async function tick() {
+    if (!token) return;
+    try {
+      if (!busy) render(await api('/api/state'));
+    } catch (e) { setBanner('Lost contact with the BBC Pool Miner program: ' + e.message, true); }
+  }
+  (async () => {
+    if (!await redeem()) return;
+    await tick();
+    if (S && S.settings.backend) hwTab = S.settings.backend;
+    setInterval(tick, 1000);
+  })();
+})();

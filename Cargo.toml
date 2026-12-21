@@ -6,6 +6,7 @@ members = [
     "crates/bbc-pool-cli",
     "crates/bbc-pool-server",
     "crates/bbc-pool-miner",
+    "crates/bbc-pool-miner-ui",
     "vendor/bbc-contract-sdk",
     "vendor/bbc-contract-env",
 ]
@@ -19,6 +20,7 @@ publish = false
 
 [workspace.dependencies]
 bbc-pool-protocol = { path = "crates/bbc-pool-protocol" }
+bbc-pool-miner = { path = "crates/bbc-pool-miner" }
 bbc-contract-sdk = { path = "vendor/bbc-contract-sdk" }
 bbc-contract-env = { path = "vendor/bbc-contract-env" }
 

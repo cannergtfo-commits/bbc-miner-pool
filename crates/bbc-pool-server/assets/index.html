@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BBC Pool</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/favicon.svg" alt="" width="34" height="34">
+    <div><b>BBC Pool</b><small>Blazar Bot Chain</small></div>
+  </div>
+  <div class="top-right">
+    <span id="netpill" class="pill">beta mainnet</span>
+    <span id="badge" class="pill">Beta · AI security-reviewed, not yet independently audited.</span>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <section class="card hero">
+    <div class="hero-left">
+      <div class="label">Pool hashrate</div>
+      <div class="big" id="hashrate">0 H/s</div>
+      <div class="status-line"><span id="statusdot" class="dot"></span><span id="statustext">Loading pool stats…</span></div>
+    </div>
+    <div class="hero-right connect">
+      <div class="label">Stratum</div>
+      <code id="endpoint">pool.blazarforce.net:3333</code>
+      <div class="hint">Quick connect: <span id="quick">bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1…</span></div>
+    </div>
+  </section>
+
+  <section class="grid stats">
+    <div class="card stat"><div class="label">Active workers</div><div class="val" id="s-workers">–</div></div>
+    <div class="card stat"><div class="label">Block height</div><div class="val" id="s-height">–</div></div>
+    <div class="card stat"><div class="label">Pool fee</div><div class="val ok" id="s-fee">0%</div></div>
+    <div class="card stat"><div class="label">Payout threshold</div><div class="val compact" id="s-threshold">–</div><div class="sub" id="s-threshold-sub">BBC</div></div>
+    <div class="card stat"><div class="label">Maturity</div><div class="val" id="s-maturity">120</div><div class="sub">blocks</div></div>
+    <div class="card stat"><div class="label">Shares</div><div class="val" id="s-shares">–</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Recent found blocks</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Height</th><th>Block hash</th><th>Status</th><th>Maturity</th></tr>
+        </thead>
+        <tbody id="blocks"></tbody>
+      </table>
+    </div>
+    <div id="noblocks" class="hint">No pool blocks recorded yet.</div>
+  </section>
+
+  <section class="card">
+    <h2>Miner lookup</h2>
+    <p class="hint">Look up a payout address. This is a read-only view of pool balances and recent payouts.</p>
+    <div class="row">
+      <input id="lookup" type="text" spellcheck="false" autocomplete="off" placeholder="bbc1…">
+      <button class="btn primary" id="lookupbtn">Look up</button>
+    </div>
+    <div id="lookuperr" class="err"></div>
+    <div id="lookupout" class="lookup-result hidden">
+      <div class="label">Worker</div>
+      <code id="m-addr"></code>
+      <div class="balances">
+        <div><div class="label">Status</div><div class="val2" id="m-status">–</div></div>
+        <div><div class="label">Hashrate</div><div class="val2" id="m-rate">–</div></div>
+        <div><div class="label">Difficulty</div><div class="val2" id="m-diff">–</div></div>
+      </div>
+      <div class="balances">
+        <div><div class="label">Immature</div><div class="val2 warn" id="m-imm">–</div></div>
+        <div><div class="label">Payable</div><div class="val2 ok" id="m-pay">–</div></div>
+        <div><div class="label">Paid</div><div class="val2" id="m-paid">–</div></div>
+      </div>
+      <h3>Recent payouts</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Batch</th><th>Amount</th><th>Status</th><th>Txid</th></tr></thead>
+          <tbody id="payouts"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>BBC mining pool for beta mainnet. 0% pool fee. Beta · AI security-reviewed, not yet independently audited.</footer>
+<script src="/app.js"></script>
+</body>
+</html>
