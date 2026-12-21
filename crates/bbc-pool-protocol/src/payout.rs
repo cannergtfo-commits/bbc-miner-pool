@@ -14,17 +14,9 @@ pub struct Payout {
     pub amount: u128,
 }
 
-/// Encode `batch_id ‖ (recipient ‖ amount)*`.
-pub fn encode_distribute(batch_id: u64, payouts: &[Payout]) -> Result<Vec<u8>, &'static str> {
-    if payouts.is_empty() {
-        return Err("empty payout batch");
-    }
-    if payouts.len() > MAX_RECIPIENTS {
-        return Err("too many recipients");
-    }
-    let mut out = Vec::with_capacity(8 + payouts.len() * 48);
-    out.extend_from_slice(&batch_id.to_le_bytes());
-    let mut sum = 0u128;
+/// Merge duplicate recipients and reject the zero address. Order is by address bytes.
+pub fn aggregate_payouts(payouts: &[Payout]) -> Result<Vec<Payout>, &'static str> {
+    let mut acc = std::collections::BTreeMap::<[u8; 32], u128>::new();
     for p in payouts {
         if p.amount == 0 {
             return Err("zero amount");
@@ -32,6 +24,31 @@ pub fn encode_distribute(batch_id: u64, payouts: &[Payout]) -> Result<Vec<u8>, &
         if p.to.0 == [0u8; 32] {
             return Err("zero address");
         }
+        let slot = acc.entry(p.to.0).or_insert(0);
+        *slot = slot.checked_add(p.amount).ok_or("amount overflow")?;
+    }
+    if acc.is_empty() {
+        return Err("empty payout batch");
+    }
+    if acc.len() > MAX_RECIPIENTS {
+        return Err("too many recipients");
+    }
+    Ok(acc
+        .into_iter()
+        .map(|(to, amount)| Payout {
+            to: Address(to),
+            amount,
+        })
+        .collect())
+}
+
+/// Encode `batch_id ‖ (recipient ‖ amount)*` after recipient aggregation.
+pub fn encode_distribute(batch_id: u64, payouts: &[Payout]) -> Result<Vec<u8>, &'static str> {
+    let payouts = aggregate_payouts(payouts)?;
+    let mut out = Vec::with_capacity(8 + payouts.len() * 48);
+    out.extend_from_slice(&batch_id.to_le_bytes());
+    let mut sum = 0u128;
+    for p in &payouts {
         sum = sum.checked_add(p.amount).ok_or("amount overflow")?;
         out.extend_from_slice(&p.to.0);
         out.extend_from_slice(&p.amount.to_le_bytes());
@@ -63,5 +80,24 @@ mod tests {
         assert_eq!(b.len(), 8 + 48);
         assert_eq!(&b[..8], &3u64.to_le_bytes());
         assert_eq!(total_amount(&p).unwrap(), 9);
+    }
+
+    #[test]
+    fn aggregates_duplicate_recipients() {
+        let p = [
+            Payout {
+                to: Address([1; 32]),
+                amount: 4,
+            },
+            Payout {
+                to: Address([1; 32]),
+                amount: 5,
+            },
+        ];
+        let merged = aggregate_payouts(&p).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].amount, 9);
+        let b = encode_distribute(1, &p).unwrap();
+        assert_eq!(b.len(), 8 + 48);
     }
 }

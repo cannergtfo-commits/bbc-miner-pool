@@ -184,6 +184,7 @@ dependencies = [
  "clap",
  "hex",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -233,6 +234,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]

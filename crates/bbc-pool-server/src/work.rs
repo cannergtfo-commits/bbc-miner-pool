@@ -35,11 +35,6 @@ fn hex32(s: &str) -> Result<[u8; 32], String> {
     b.try_into().map_err(|_| "hex32 length".into())
 }
 
-fn header_chain_id(v: &Value) -> Result<u32, String> {
-    let h = v.get("header").ok_or("header")?;
-    u32::try_from(u64_field(h, "chain_id")?).map_err(|_| "header.chain_id".into())
-}
-
 fn u64_field(v: &Value, name: &str) -> Result<u64, String> {
     match v.get(name) {
         Some(Value::Number(n)) => n.as_u64().ok_or_else(|| format!("{name} u64")),
@@ -85,8 +80,8 @@ pub fn parse_work(v: &Value, payout: &str) -> Result<PoolWork, String> {
     }
     let h = v.get("header").ok_or("header")?;
     let header = BlockHeader {
-        version: u64_field(h, "version")? as u32,
-        chain_id: u64_field(h, "chain_id")? as u32,
+        version: u32::try_from(u64_field(h, "version")?).map_err(|_| "header.version")?,
+        chain_id: u32::try_from(u64_field(h, "chain_id")?).map_err(|_| "header.chain_id")?,
         height: u64_field(h, "height")?,
         prev_id: Hash32(hex32(
             h.get("prev_id").and_then(Value::as_str).ok_or("prev_id")?,
@@ -124,7 +119,7 @@ pub fn parse_work(v: &Value, payout: &str) -> Result<PoolWork, String> {
     if header.version != HEADER_VERSION {
         return Err("header version".into());
     }
-    if header.chain_id != header_chain_id(v)? {
+    if header.chain_id != MAINNET_CHAIN_ID {
         return Err("header.chain_id mismatch".into());
     }
     if header.height != height {
@@ -204,14 +199,28 @@ pub fn fetch_work(rpc: &RpcClient, payout: &str) -> Result<PoolWork, String> {
     parse_work(&v, payout)
 }
 
+/// Normalize a block id hex string for comparison.
+pub fn normalize_id(s: &str) -> &str {
+    s.strip_prefix("0x").unwrap_or(s)
+}
+
 /// Refresh work only when there is no template or the tip moved.
 ///
-/// A mining template's `height` is `tip + 1`. Fetching on every share would mint new
-/// timestamps and fill the node's 64-template cache.
-pub fn tip_changed(current: Option<&PoolWork>, tip_height: u64) -> bool {
+/// A mining template's `height` is `tip + 1`, and `header.prev_id` is the tip hash.
+/// Fetching on every share would mint new timestamps and fill the node's 64-template cache.
+/// Same-height reorgs change `tip_id` even when `tip_height` is unchanged.
+pub fn tip_changed(current: Option<&PoolWork>, tip_height: u64, tip_id: Option<&str>) -> bool {
     match current {
         None => true,
-        Some(w) => w.height != tip_height.saturating_add(1),
+        Some(w) => {
+            if w.height != tip_height.saturating_add(1) {
+                return true;
+            }
+            if let Some(id) = tip_id {
+                return w.header.prev_id.to_hex() != normalize_id(id);
+            }
+            false
+        }
     }
 }
 
@@ -303,8 +312,34 @@ mod tests {
         let payout = encode_mainnet(&Address([0x42; 32]));
         let (_h, v) = sample(&payout);
         let w = parse_work(&v, &payout).unwrap();
-        assert!(!tip_changed(Some(&w), 9));
-        assert!(tip_changed(Some(&w), 10));
-        assert!(tip_changed(None, 9));
+        let tip = w.header.prev_id.to_hex();
+        assert!(!tip_changed(Some(&w), 9, Some(&tip)));
+        assert!(tip_changed(Some(&w), 10, Some(&tip)));
+        assert!(tip_changed(None, 9, None));
+    }
+
+    #[test]
+    fn same_height_reorg_is_detected() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let (_h, v) = sample(&payout);
+        let w = parse_work(&v, &payout).unwrap();
+        let other = "22".repeat(32);
+        assert!(tip_changed(Some(&w), 9, Some(&other)));
+    }
+
+    #[test]
+    fn rejects_wrong_header_chain_id() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let (_h, mut v) = sample(&payout);
+        v["header"]["chain_id"] = json!(1);
+        assert!(parse_work(&v, &payout).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_header_chain_id() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let (_h, mut v) = sample(&payout);
+        v["header"]["chain_id"] = json!(u64::from(u32::MAX) + 1);
+        assert!(parse_work(&v, &payout).is_err());
     }
 }

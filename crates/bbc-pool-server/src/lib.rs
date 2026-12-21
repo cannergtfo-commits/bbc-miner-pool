@@ -1,5 +1,14 @@
 //! BBC mining pool server library: work, shares, PPLNS, payouts, persistence.
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::arithmetic_side_effects
+    )
+)]
+
 pub mod config;
 pub mod keys;
 pub mod payout;
@@ -15,7 +24,8 @@ use bbc_pool_protocol::payout::{Payout, encode_distribute, total_amount};
 use bbc_pool_protocol::rpc::{RpcClient, require_simulate_success};
 use bbc_pool_protocol::stratum::{JobNotify, StratumRequest, StratumResponse, encode_line};
 use bbc_pool_protocol::{
-    MAINNET_CHAIN_ID, MAINNET_GENESIS_ID, MATURITY_BLOCKS, decode_mainnet, encode_mainnet,
+    MAINNET_CHAIN_ID, MAINNET_GENESIS_ID, MATURITY_BLOCKS, canonical_mainnet, decode_mainnet,
+    encode_mainnet, is_zero_address,
 };
 use bbc_pow::{PowAlgorithm, ProgPow094};
 use bbc_sdk::sign;
@@ -23,13 +33,21 @@ use bbc_types::encode::Canonical;
 use bbc_types::{Action, Amount, TxBody};
 use config::Config;
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store::Store;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use store::{PayoutBatch, Store};
 use work::PoolWork;
+
+/// Maximum malformed JSON lines before disconnect.
+const MAX_MALFORMED: u32 = 8;
+/// Maximum invalid shares before disconnect.
+const MAX_INVALID_SHARES: u32 = 32;
+/// Maximum `mining.submit` calls per connection per minute.
+const MAX_SUBMITS_PER_MIN: usize = 120;
 
 /// Submitted share fields from `mining.submit`.
 struct ShareSubmit<'a> {
@@ -38,6 +56,7 @@ struct ShareSubmit<'a> {
     nonce: u64,
     mix_hex: &'a str,
     difficulty: u64,
+    prev_difficulty: Option<u64>,
     range: nonce::NonceRange,
 }
 
@@ -56,8 +75,8 @@ pub struct Pool {
 
 impl Pool {
     /// Build a pool from config.
-    pub fn new(cfg: Config) -> Result<Self, String> {
-        decode_mainnet(&cfg.payout_address).map_err(|e| e.to_string())?;
+    pub fn new(mut cfg: Config) -> Result<Self, String> {
+        cfg.validate()?;
         let rpc = RpcClient::connect(&cfg.rpc_url).map_err(|e| e.to_string())?;
         let store = Store::open(&cfg.db_path)?;
         let algo = ProgPow094::for_params(&bbc_types::params::ChainParams::mainnet())
@@ -81,10 +100,10 @@ impl Pool {
             .unwrap_or(0)
     }
 
-    /// Refresh the template if the tip moved.
-    pub fn refresh_if_needed(&self, tip_height: u64) -> Result<bool, String> {
+    /// Refresh the template if the tip moved or the tip hash changed.
+    pub fn refresh_if_needed(&self, tip_height: u64, tip_id: Option<&str>) -> Result<bool, String> {
         let current = self.work.lock().map_err(|_| "work lock")?.clone();
-        if !work::tip_changed(current.as_ref(), tip_height) {
+        if !work::tip_changed(current.as_ref(), tip_height, tip_id) {
             return Ok(false);
         }
         let w = work::fetch_work(&self.rpc, &self.cfg.payout_address)?;
@@ -124,15 +143,7 @@ impl Pool {
         if !nonce::contains(share.range, share.nonce) {
             return Err("nonce outside assigned partition".into());
         }
-        {
-            let mut seen = self.seen.lock().map_err(|_| "seen")?;
-            if !seen.insert((work.template.clone(), share.nonce)) {
-                return Err("duplicate share".into());
-            }
-        }
-        let mix_bytes = hex::decode(share.mix_hex.strip_prefix("0x").unwrap_or(share.mix_hex))
-            .map_err(|_| "bad mix")?;
-        let mix_arr: [u8; 32] = mix_bytes.try_into().map_err(|_| "mix length")?;
+        let mix_arr = parse_mix(share.mix_hex)?;
         let out = self
             .algo
             .evaluate(&work.pow_preimage, work.height, share.nonce)
@@ -140,15 +151,22 @@ impl Pool {
         if out.mix_hash != Hash32(mix_arr) {
             return Err("bad mix".into());
         }
-        let share_t = share_target(share.difficulty).0;
-        if !hash_meets_target(out.value, share_t) {
-            return Err("low difficulty share".into());
+        let credited = credited_difficulty(out.value, share.difficulty, share.prev_difficulty)
+            .ok_or("low difficulty share")?;
+        {
+            let mut seen = self.seen.lock().map_err(|_| "seen")?;
+            if seen.len() >= self.cfg.max_seen_shares {
+                return Err("share cache full".into());
+            }
+            if !seen.insert((work.template.clone(), share.nonce)) {
+                return Err("duplicate share".into());
+            }
         }
         self.store.insert_share(
             share.address,
             &work.template,
             share.nonce,
-            share.difficulty,
+            credited,
             work.height,
             Self::now(),
         )?;
@@ -161,30 +179,53 @@ impl Pool {
                 .map_err(|e| e.to_string())?;
             let status = res.get("status").and_then(Value::as_str).unwrap_or("");
             if status == "accepted" {
-                self.store
-                    .insert_block(work.height, &work.template, share.nonce, work.reward)?;
+                let mut header = work.header.clone();
+                header.nonce = share.nonce;
+                header.mix_hash = out.mix_hash;
+                let block_id = header.id().to_hex();
                 let shares = self.store.recent_shares(self.cfg.pplns_window)?;
-                for c in pplns::split(work.reward, &shares) {
-                    self.store.credit_immature(
-                        &c.address,
-                        work.height,
-                        c.amount,
-                        work.height.saturating_add(MATURITY_BLOCKS),
-                    )?;
-                }
+                let credits: Vec<(String, u128)> = pplns::split(work.reward, &shares)
+                    .into_iter()
+                    .map(|c| (c.address, c.amount))
+                    .collect();
+                self.store.record_found_block(store::FoundBlock {
+                    block_id: &block_id,
+                    height: work.height,
+                    template: &work.template,
+                    nonce: share.nonce,
+                    reward: work.reward,
+                    mature_at: work.height.saturating_add(MATURITY_BLOCKS),
+                    credits: &credits,
+                })?;
             }
         }
         Ok(block)
     }
 
-    /// Mature balances at `height`.
+    /// Mature balances at `height` after verifying canonical inclusion.
     pub fn mature(&self, height: u64) -> Result<(), String> {
-        self.store.mature(height)
+        let ready = self.store.immature_ready(height, MATURITY_BLOCKS)?;
+        for block in ready {
+            let v = self
+                .rpc
+                .get_block(json!(block.height))
+                .map_err(|e| e.to_string())?;
+            if canonical_match(&v, &block.block_id, &self.cfg.payout_address) {
+                self.store.promote_block(&block.block_id)?;
+            } else {
+                eprintln!(
+                    "orphaning block {} at height {}: canonical inclusion mismatch",
+                    block.block_id, block.height
+                );
+                self.store.orphan_block(&block.block_id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stats JSON.
     pub fn stats_json(&self) -> Result<Value, String> {
-        let s = self.store.stats()?;
+        let s = self.store.stats(self.cfg.stats_miner_limit)?;
         let height = self.current_work().map(|w| w.height).unwrap_or(0);
         let window = 60u64;
         let since = Self::now().saturating_sub(window);
@@ -210,6 +251,79 @@ impl Pool {
     pub fn rpc(&self) -> &RpcClient {
         &self.rpc
     }
+
+    /// Drop old shares while retaining the PPLNS window.
+    pub fn prune_shares(&self) -> Result<(), String> {
+        let keep = self.cfg.pplns_window.saturating_mul(2).max(1);
+        let older_than = Self::now().saturating_sub(3600);
+        self.store.prune_shares(older_than, keep)
+    }
+}
+
+/// Parse a 32-byte mix hash. Rejects bad hex before any share cache insert.
+pub fn parse_mix(mix_hex: &str) -> Result<[u8; 32], String> {
+    let mix_bytes = hex::decode(mix_hex.strip_prefix("0x").unwrap_or(mix_hex))
+        .map_err(|_| "bad mix".to_string())?;
+    mix_bytes.try_into().map_err(|_| "mix length".to_string())
+}
+
+/// Difficulty to credit: current, or previous during the vardiff grace window.
+pub fn credited_difficulty(
+    value: bbc_types::U256,
+    current: u64,
+    previous: Option<u64>,
+) -> Option<u64> {
+    if hash_meets_target(value, share_target(current).0) {
+        return Some(current.max(1));
+    }
+    if let Some(prev) = previous
+        && prev != current
+        && hash_meets_target(value, share_target(prev).0)
+    {
+        return Some(prev.max(1));
+    }
+    None
+}
+
+/// Canonicalize and reject zero / payout-contract miner addresses.
+pub fn authorize_miner(raw: &str, payout_contract: Option<&str>) -> Result<String, String> {
+    let (addr, canonical) = canonical_mainnet(raw).map_err(|e| e.to_string())?;
+    if is_zero_address(&addr) {
+        return Err("zero address".into());
+    }
+    if let Some(contract) = payout_contract {
+        let (c, _) = canonical_mainnet(contract).map_err(|e| e.to_string())?;
+        if c == addr {
+            return Err("payout contract address".into());
+        }
+    }
+    Ok(canonical)
+}
+
+fn canonical_match(block: &Value, block_id: &str, payout_address: &str) -> bool {
+    let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+    if work::normalize_id(id) != work::normalize_id(block_id) {
+        return false;
+    }
+    let Ok(payout) = decode_mainnet(payout_address) else {
+        return false;
+    };
+    let Some(outs) = block
+        .get("coinbase")
+        .and_then(|c| c.get("outputs"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    if outs.is_empty() {
+        return false;
+    }
+    outs.iter().all(|o| {
+        o.get("address")
+            .and_then(Value::as_str)
+            .and_then(|s| decode_mainnet(s).ok())
+            == Some(payout)
+    })
 }
 
 fn current_notify(pool: &Pool, range: nonce::NonceRange) -> Option<JobNotify> {
@@ -226,13 +340,24 @@ fn current_notify(pool: &Pool, range: nonce::NonceRange) -> Option<JobNotify> {
     })
 }
 
+struct StratumSession {
+    authorized: Option<String>,
+    difficulty: u64,
+    sent_difficulty: Option<u64>,
+    prev_difficulty: Option<u64>,
+    range: nonce::NonceRange,
+    last_job: u64,
+    share_times: VecDeque<u64>,
+    submit_times: VecDeque<u64>,
+    malformed: u32,
+    invalid_shares: u32,
+    authorized_once: bool,
+}
+
 fn handle_stratum(
     pool: &Pool,
     req: &StratumRequest,
-    authorized: &mut Option<String>,
-    difficulty: &mut u64,
-    range: nonce::NonceRange,
-    share_times: &mut VecDeque<u64>,
+    session: &mut StratumSession,
 ) -> Result<Option<StratumResponse>, String> {
     match req.method.as_str() {
         "mining.subscribe" => Ok(Some(StratumResponse {
@@ -241,31 +366,52 @@ fn handle_stratum(
             error: None,
         })),
         "mining.authorize" => {
-            let user = req.params.first().and_then(Value::as_str).unwrap_or("");
-            let addr = user.split('.').next().unwrap_or(user);
-            if decode_mainnet(addr).is_err() {
+            if session.authorized_once {
                 return Ok(Some(StratumResponse {
                     id: req.id.clone(),
                     result: Some(json!(false)),
-                    error: Some(json!([24, "invalid bbc1 address", Value::Null])),
+                    error: Some(json!([24, "already authorized", Value::Null])),
                 }));
             }
-            pool.store.touch_worker(addr, *difficulty, Pool::now())?;
-            *authorized = Some(addr.to_string());
-            Ok(Some(StratumResponse {
-                id: req.id.clone(),
-                result: Some(json!(true)),
-                error: None,
-            }))
+            let user = req.params.first().and_then(Value::as_str).unwrap_or("");
+            let addr = user.split('.').next().unwrap_or(user);
+            match authorize_miner(addr, pool.cfg.payout_contract.as_deref()) {
+                Ok(canonical) => {
+                    session.authorized_once = true;
+                    session.authorized = Some(canonical);
+                    Ok(Some(StratumResponse {
+                        id: req.id.clone(),
+                        result: Some(json!(true)),
+                        error: None,
+                    }))
+                }
+                Err(e) => Ok(Some(StratumResponse {
+                    id: req.id.clone(),
+                    result: Some(json!(false)),
+                    error: Some(json!([24, e, Value::Null])),
+                })),
+            }
         }
         "mining.submit" => {
-            let Some(addr) = authorized.clone() else {
+            let Some(addr) = session.authorized.clone() else {
                 return Ok(Some(StratumResponse {
                     id: req.id.clone(),
                     result: Some(json!(false)),
                     error: Some(json!([24, "unauthorized", Value::Null])),
                 }));
             };
+            let now = Pool::now();
+            session.submit_times.push_back(now);
+            while session
+                .submit_times
+                .front()
+                .is_some_and(|t| now.saturating_sub(*t) > 60)
+            {
+                session.submit_times.pop_front();
+            }
+            if session.submit_times.len() > MAX_SUBMITS_PER_MIN {
+                return Err("submit rate limit".into());
+            }
             let job = req.params.get(1).and_then(Value::as_str).unwrap_or("");
             let nonce = req
                 .params
@@ -281,34 +427,45 @@ fn handle_stratum(
                 job_id: job,
                 nonce,
                 mix_hex: mix,
-                difficulty: *difficulty,
-                range,
+                difficulty: session.difficulty,
+                prev_difficulty: session.prev_difficulty,
+                range: session.range,
             }) {
                 Ok(_) => {
-                    let now = Pool::now();
-                    share_times.push_back(now);
-                    while share_times
+                    session.share_times.push_back(now);
+                    while session
+                        .share_times
                         .front()
                         .is_some_and(|t| now.saturating_sub(*t) > 60)
                     {
-                        share_times.pop_front();
+                        session.share_times.pop_front();
                     }
-                    *difficulty = vardiff::adjust(
-                        *difficulty,
-                        share_times.len() as u64,
+                    let next = vardiff::adjust(
+                        session.difficulty,
+                        session.share_times.len() as u64,
                         pool.cfg.vardiff_shares_per_min,
                     );
+                    if next != session.difficulty {
+                        session.prev_difficulty = Some(session.difficulty);
+                        session.difficulty = next;
+                    }
                     Ok(Some(StratumResponse {
                         id: req.id.clone(),
                         result: Some(json!(true)),
                         error: None,
                     }))
                 }
-                Err(e) => Ok(Some(StratumResponse {
-                    id: req.id.clone(),
-                    result: Some(json!(false)),
-                    error: Some(json!([23, e, Value::Null])),
-                })),
+                Err(e) => {
+                    session.invalid_shares = session.invalid_shares.saturating_add(1);
+                    if session.invalid_shares >= MAX_INVALID_SHARES {
+                        return Err("too many invalid shares".into());
+                    }
+                    Ok(Some(StratumResponse {
+                        id: req.id.clone(),
+                        result: Some(json!(false)),
+                        error: Some(json!([23, e, Value::Null])),
+                    }))
+                }
             }
         }
         _ => Ok(Some(StratumResponse {
@@ -324,28 +481,7 @@ fn write_json<S: Write>(stream: &mut S, v: &impl serde::Serialize) -> Result<(),
     stream.write_all(line.as_bytes()).map_err(|e| e.to_string())
 }
 
-fn push_job<S: Write>(
-    pool: &Pool,
-    stream: &mut S,
-    range: nonce::NonceRange,
-    difficulty: u64,
-    last_job: &mut u64,
-) -> Result<(), String> {
-    let seq = pool.job_seq();
-    if seq == *last_job {
-        return Ok(());
-    }
-    let Some(job) = current_notify(pool, range) else {
-        return Ok(());
-    };
-    write_json(
-        stream,
-        &json!({
-            "id": null,
-            "method": "mining.notify",
-            "params": job.to_params(),
-        }),
-    )?;
+fn send_difficulty<S: Write>(stream: &mut S, difficulty: u64) -> Result<(), String> {
     write_json(
         stream,
         &json!({
@@ -353,59 +489,112 @@ fn push_job<S: Write>(
             "method": "mining.set_difficulty",
             "params": [difficulty],
         }),
-    )?;
-    *last_job = seq;
+    )
+}
+
+fn push_job<S: Write>(
+    pool: &Pool,
+    stream: &mut S,
+    session: &mut StratumSession,
+) -> Result<(), String> {
+    let seq = pool.job_seq();
+    if seq != session.last_job {
+        let Some(job) = current_notify(pool, session.range) else {
+            return Ok(());
+        };
+        write_json(
+            stream,
+            &json!({
+                "id": null,
+                "method": "mining.notify",
+                "params": job.to_params(),
+            }),
+        )?;
+        session.last_job = seq;
+        session.prev_difficulty = None;
+        send_difficulty(stream, session.difficulty)?;
+        session.sent_difficulty = Some(session.difficulty);
+        return Ok(());
+    }
+    if session.sent_difficulty != Some(session.difficulty) {
+        send_difficulty(stream, session.difficulty)?;
+        session.sent_difficulty = Some(session.difficulty);
+    }
     Ok(())
 }
 
 /// Serve one Stratum connection (plain TCP or TLS).
 pub fn serve_stratum_io<S: Read + Write>(pool: Arc<Pool>, mut stream: S) -> Result<(), String> {
     let mut buf = Vec::new();
-    let mut authorized: Option<String> = None;
-    let mut difficulty = pool.cfg.start_difficulty.max(1);
     let prefix = pool.next_prefix();
-    let range = partition(prefix);
+    let mut session = StratumSession {
+        authorized: None,
+        difficulty: pool.cfg.start_difficulty.max(1),
+        sent_difficulty: None,
+        prev_difficulty: None,
+        range: partition(prefix),
+        last_job: 0,
+        share_times: VecDeque::new(),
+        submit_times: VecDeque::new(),
+        malformed: 0,
+        invalid_shares: 0,
+        authorized_once: false,
+    };
     let mut tmp = [0u8; 2048];
-    let mut last_job = 0u64;
-    let mut share_times = VecDeque::new();
+    let started = Instant::now();
+    let mut last_activity = Instant::now();
+    let auth_timeout = Duration::from_secs(pool.cfg.auth_timeout_secs);
+    let idle_timeout = Duration::from_secs(pool.cfg.idle_timeout_secs);
+    let max_line = pool.cfg.max_line_bytes;
     loop {
+        if session.authorized.is_none() && started.elapsed() > auth_timeout {
+            return Err("auth timeout".into());
+        }
+        if last_activity.elapsed() > idle_timeout {
+            return Err("idle timeout".into());
+        }
         match stream.read(&mut tmp) {
             Ok(0) => return Ok(()),
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                last_activity = Instant::now();
+                buf.extend_from_slice(&tmp[..n]);
+            }
             Err(e)
                 if e.kind() == std::io::ErrorKind::TimedOut
                     || e.kind() == std::io::ErrorKind::WouldBlock =>
             {
-                if authorized.is_some() {
-                    push_job(&pool, &mut stream, range, difficulty, &mut last_job)?;
+                if session.authorized.is_some() {
+                    push_job(&pool, &mut stream, &mut session)?;
                 }
                 continue;
             }
             Err(e) => return Err(e.to_string()),
         }
-        if buf.len() > 1024 * 1024 {
+        if buf.len() > max_line {
             return Err("stratum buffer".into());
         }
         while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+            if i + 1 > max_line {
+                return Err("stratum line too long".into());
+            }
             let line: Vec<u8> = buf.drain(..=i).collect();
             let text = String::from_utf8_lossy(&line);
             let req: StratumRequest = match serde_json::from_str(text.trim()) {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(_) => {
+                    session.malformed = session.malformed.saturating_add(1);
+                    if session.malformed >= MAX_MALFORMED {
+                        return Err("too many malformed messages".into());
+                    }
+                    continue;
+                }
             };
-            let resp = handle_stratum(
-                &pool,
-                &req,
-                &mut authorized,
-                &mut difficulty,
-                range,
-                &mut share_times,
-            )?;
+            let resp = handle_stratum(&pool, &req, &mut session)?;
             if let Some(r) = resp {
                 write_json(&mut stream, &r)?;
             }
-            if authorized.is_some() {
-                push_job(&pool, &mut stream, range, difficulty, &mut last_job)?;
+            if session.authorized.is_some() {
+                push_job(&pool, &mut stream, &mut session)?;
             }
         }
     }
@@ -441,6 +630,61 @@ pub fn load_tls(
     Ok(Arc::new(cfg))
 }
 
+struct ConnLimiter {
+    global: AtomicUsize,
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
+    max_global: usize,
+    max_per_ip: usize,
+}
+
+impl ConnLimiter {
+    fn new(max_global: usize, max_per_ip: usize) -> Self {
+        Self {
+            global: AtomicUsize::new(0),
+            per_ip: Mutex::new(HashMap::new()),
+            max_global,
+            max_per_ip,
+        }
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> bool {
+        let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let current_ip = *map.get(&ip).unwrap_or(&0);
+        if current_ip >= self.max_per_ip {
+            return false;
+        }
+        let global = self.global.load(Ordering::SeqCst);
+        if global >= self.max_global {
+            return false;
+        }
+        self.global.fetch_add(1, Ordering::SeqCst);
+        map.insert(ip, current_ip + 1);
+        true
+    }
+
+    fn release(&self, ip: IpAddr) {
+        self.global.fetch_sub(1, Ordering::SeqCst);
+        let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&ip);
+            }
+        }
+    }
+}
+
+struct ConnGuard {
+    limiter: Arc<ConnLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.limiter.release(self.ip);
+    }
+}
+
 /// Bind and accept Stratum connections. When `tls` is set, each socket is wrapped in TLS.
 pub fn listen_stratum(
     pool: Arc<Pool>,
@@ -448,22 +692,42 @@ pub fn listen_stratum(
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(bind).map_err(|e| e.to_string())?;
+    let limiter = Arc::new(ConnLimiter::new(
+        pool.cfg.max_connections,
+        pool.cfg.max_connections_per_ip,
+    ));
     for conn in listener.incoming() {
         let stream = conn.map_err(|e| e.to_string())?;
+        let ip = stream
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        if !limiter.try_acquire(ip) {
+            drop(stream);
+            continue;
+        }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let p = pool.clone();
         let tls = tls.clone();
+        let guard = ConnGuard {
+            limiter: limiter.clone(),
+            ip,
+        };
         std::thread::spawn(move || {
+            let _guard = guard;
             if let Some(cfg) = tls {
                 match rustls::ServerConnection::new(cfg) {
                     Ok(conn) => {
                         let tls_stream = rustls::StreamOwned::new(conn, stream);
-                        let _ = serve_stratum_io(p, tls_stream);
+                        if let Err(e) = serve_stratum_io(p, tls_stream) {
+                            eprintln!("stratum: {e}");
+                        }
                     }
                     Err(e) => eprintln!("tls accept: {e}"),
                 }
-            } else {
-                let _ = serve_stratum_conn(p, stream);
+            } else if let Err(e) = serve_stratum_conn(p, stream) {
+                eprintln!("stratum: {e}");
             }
         });
     }
@@ -492,14 +756,20 @@ fn fees_from(est: &Value) -> Result<(u128, u128), String> {
     Ok((max_fee, tip))
 }
 
-fn simulate_or_send(
+struct BuiltPayout {
+    hex_tx: String,
+    txid: String,
+    nonce: u64,
+}
+
+fn build_payout_tx(
     pool: &Pool,
     kp: &bbc_crypto::sig::signing::MlDsa65Keypair,
     contract: bbc_crypto::Address,
     batch_id: u64,
     list: &[Payout],
-    live: bool,
-) -> Result<(), String> {
+    nonce_override: Option<u64>,
+) -> Result<BuiltPayout, String> {
     let info = pool.rpc.chain_info().map_err(|e| e.to_string())?;
     let chain_id = info
         .get("chain_id")
@@ -525,10 +795,13 @@ fn simulate_or_send(
         .rpc
         .get_account(&encode_mainnet(&sender))
         .map_err(|e| e.to_string())?;
-    let nonce = acct
-        .get("next_nonce")
-        .and_then(Value::as_u64)
-        .ok_or("account.next_nonce")?;
+    let nonce = match nonce_override {
+        Some(n) => n,
+        None => acct
+            .get("next_nonce")
+            .and_then(Value::as_u64)
+            .ok_or("account.next_nonce")?,
+    };
     let include_pk = acct.get("key_scheme").map(Value::is_null).unwrap_or(true);
     let gas_limit = 20_000_000u64;
     let est = pool
@@ -538,11 +811,12 @@ fn simulate_or_send(
     let (max_fee, tip) = fees_from(&est)?;
     let args = encode_distribute(batch_id, list).map_err(|e| e.to_string())?;
     let value = total_amount(list).map_err(|e| e.to_string())?;
+    let valid_until = height.saturating_add(120);
     let body = TxBody {
         chain_id: MAINNET_CHAIN_ID,
         sender,
         nonce,
-        valid_until: height.saturating_add(120),
+        valid_until,
         gas_limit,
         max_fee_per_gas: max_fee,
         max_priority_fee_per_gas: tip,
@@ -554,6 +828,7 @@ fn simulate_or_send(
         },
         max_storage_deposit: 0,
     };
+    let txid = body.txid().to_hex();
     let signed = sign::sign(kp, body, &genesis, include_pk).map_err(|e| e.to_string())?;
     let hex_tx = hex::encode(signed.to_canonical_bytes());
     let sim = pool.rpc.simulate(&hex_tx).map_err(|e| e.to_string())?;
@@ -565,50 +840,129 @@ fn simulate_or_send(
             .and_then(Value::as_str)
             .unwrap_or("?")
     );
-    if !live {
-        return Ok(());
-    }
-    let res = pool.rpc.send_raw(&hex_tx).map_err(|e| e.to_string())?;
-    let txid = res
-        .get("txid")
-        .and_then(Value::as_str)
-        .ok_or("sendRawTransaction.txid")?;
-    eprintln!("payout broadcast batch {batch_id} txid={txid}");
-    wait_receipt(pool, txid)?;
-    for p in list {
-        pool.store.mark_paid(&encode_mainnet(&p.to), p.amount)?;
-    }
-    Ok(())
+    Ok(BuiltPayout {
+        hex_tx,
+        txid,
+        nonce,
+    })
 }
 
-fn wait_receipt(pool: &Pool, txid: &str) -> Result<(), String> {
-    for _ in 0..40 {
-        if let Ok(r) = pool.rpc.get_receipt(txid) {
-            let status = r.get("status").and_then(Value::as_str).unwrap_or("");
+fn is_not_found(err: &bbc_pool_protocol::rpc::RpcError) -> bool {
+    match err {
+        bbc_pool_protocol::rpc::RpcError::Method { message, .. } => {
+            message.eq_ignore_ascii_case("not found") || message.contains("not found")
+        }
+        _ => false,
+    }
+}
+
+fn receipt_status(pool: &Pool, txid: &str) -> Result<Option<String>, String> {
+    match pool.rpc.get_receipt(txid) {
+        Ok(r) => Ok(r.get("status").and_then(Value::as_str).map(str::to_string)),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn tx_known(pool: &Pool, txid: &str) -> Result<bool, String> {
+    match pool.rpc.get_transaction(txid) {
+        Ok(_) => Ok(true),
+        Err(e) if is_not_found(&e) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn best_height(pool: &Pool) -> Result<u64, String> {
+    let info = pool.rpc.chain_info().map_err(|e| e.to_string())?;
+    info.get("best_height")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "chainInfo.best_height".into())
+}
+
+fn sender_next_nonce(
+    pool: &Pool,
+    kp: &bbc_crypto::sig::signing::MlDsa65Keypair,
+) -> Result<u64, String> {
+    let sender = sign::address(kp);
+    let acct = pool
+        .rpc
+        .get_account(&encode_mainnet(&sender))
+        .map_err(|e| e.to_string())?;
+    acct.get("next_nonce")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "account.next_nonce".into())
+}
+
+/// Reconcile an unresolved payout batch against receipts, the mempool, and the sender nonce.
+fn reconcile_batch(
+    pool: &Pool,
+    kp: Option<&bbc_crypto::sig::signing::MlDsa65Keypair>,
+    batch: &PayoutBatch,
+) -> Result<bool, String> {
+    if let Some(txid) = batch.txid.as_deref() {
+        if let Some(status) = receipt_status(pool, txid)? {
             if status == "success" {
-                return Ok(());
+                pool.store.confirm_batch(batch.batch_id)?;
+                eprintln!("payout batch {} confirmed txid={txid}", batch.batch_id);
+                return Ok(true);
             }
-            if !status.is_empty() && status != "pending" {
-                return Err(format!("payout receipt status {status}"));
+            if status == "failed" {
+                pool.store.refund_batch(batch.batch_id)?;
+                eprintln!("payout batch {} failed; balances refunded", batch.batch_id);
+                return Ok(true);
             }
         }
-        std::thread::sleep(Duration::from_secs(3));
+        let height = best_height(pool)?;
+        let known = tx_known(pool, txid)?;
+        if !known && height > batch.valid_until {
+            pool.store.refund_batch(batch.batch_id)?;
+            eprintln!(
+                "payout batch {} expired at height {height} (valid_until {}); refunded",
+                batch.batch_id, batch.valid_until
+            );
+            return Ok(true);
+        }
+        if !known && let Some(hex_tx) = batch.signed_tx.as_deref() {
+            match pool.rpc.send_raw(hex_tx) {
+                Ok(_) => {
+                    pool.store.mark_batch_pending(batch.batch_id)?;
+                    eprintln!("payout batch {} rebroadcast txid={txid}", batch.batch_id);
+                }
+                Err(e) => eprintln!("payout rebroadcast batch {}: {e}", batch.batch_id),
+            }
+        }
+        let _ = kp;
+        return Ok(false);
     }
-    Err("payout receipt not confirmed".into())
+    // Prepared but never signed: nothing was broadcast.
+    pool.store.refund_batch(batch.batch_id)?;
+    eprintln!(
+        "payout batch {} had no signed tx; refunded reserved balances",
+        batch.batch_id
+    );
+    Ok(true)
+}
+
+fn items_from_group(group: &[Payout]) -> Vec<(String, u128)> {
+    group
+        .iter()
+        .map(|p| (encode_mainnet(&p.to), p.amount))
+        .collect()
+}
+
+fn payouts_from_batch(batch: &PayoutBatch) -> Result<Vec<Payout>, String> {
+    let mut out = Vec::new();
+    for (addr, amount) in &batch.items {
+        out.push(Payout {
+            to: decode_mainnet(addr).map_err(|e| e.to_string())?,
+            amount: *amount,
+        });
+    }
+    Ok(out)
 }
 
 /// Dry-run or live payout pass. Live mode broadcasts only when `dry_run_payouts` is false.
 pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
-    let threshold: u128 = pool
-        .cfg
-        .payout_threshold
-        .parse()
-        .map_err(|_| "bad payout_threshold")?;
-    let rows = pool.store.payable_above(threshold)?;
-    let groups = payout::batches(&rows)?;
-    if groups.is_empty() {
-        return Ok(0);
-    }
     let live = !pool.cfg.dry_run_payouts;
     if live && (pool.cfg.payout_contract.is_none() || pool.cfg.payout_key_file.is_none()) {
         return Err("live payouts need payout_contract and payout_key_file".into());
@@ -626,33 +980,139 @@ pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
         .as_deref()
         .map(keys::load_keypair)
         .transpose()?;
-    for g in &groups {
-        let batch_id = pool.store.next_batch_id()?;
-        eprintln!(
-            "payout {} batch {batch_id}: {} recipients, total {}",
-            if live { "live" } else { "dry-run" },
-            g.len(),
-            total_amount(g).unwrap_or(0)
-        );
-        if let (Some(contract), Some(kp)) = (contract, kp.as_ref()) {
-            simulate_or_send(pool, kp, contract, batch_id, g, live)?;
-        } else if live {
-            return Err("live payouts need payout_contract and payout_key_file".into());
+
+    if let Some(pending) = pool.store.pending_batch()? {
+        if pending.status == "prepared" && pending.signed_tx.is_none() {
+            if let (Some(contract), Some(kp)) = (contract, kp.as_ref()) {
+                let list = payouts_from_batch(&pending)?;
+                let built = build_payout_tx(
+                    pool,
+                    kp,
+                    contract,
+                    pending.batch_id,
+                    &list,
+                    Some(pending.sender_nonce),
+                )?;
+                pool.store
+                    .attach_signed_tx(pending.batch_id, &built.txid, &built.hex_tx)?;
+                if live {
+                    match pool.rpc.send_raw(&built.hex_tx) {
+                        Ok(_) => pool.store.mark_batch_pending(pending.batch_id)?,
+                        Err(e) => eprintln!("payout broadcast batch {}: {e}", pending.batch_id),
+                    }
+                }
+            } else {
+                pool.store.refund_batch(pending.batch_id)?;
+            }
+        }
+        if let Some(still) = pool.store.pending_batch()? {
+            let resolved = reconcile_batch(pool, kp.as_ref(), &still)?;
+            if !resolved {
+                return Ok(0);
+            }
         }
     }
-    Ok(groups.len())
+
+    let threshold: u128 = pool
+        .cfg
+        .payout_threshold
+        .parse()
+        .map_err(|_| "bad payout_threshold")?;
+    let rows = pool.store.payable_above(threshold)?;
+    let (groups, quarantined) = payout::batches(&rows, pool.cfg.payout_contract.as_deref())?;
+    for q in quarantined {
+        eprintln!("quarantine payout recipient {}: {}", q.address, q.reason);
+        pool.store.quarantine(&q.address, &q.reason)?;
+    }
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    let mut n = 0usize;
+    for g in &groups {
+        if !live {
+            let batch_id = pool.store.peek_batch_id()?;
+            eprintln!(
+                "payout dry-run batch {batch_id}: {} recipients, total {}",
+                g.len(),
+                total_amount(g).unwrap_or(0)
+            );
+            if let (Some(contract), Some(kp)) = (contract, kp.as_ref()) {
+                let _ = build_payout_tx(pool, kp, contract, batch_id, g, None)?;
+            }
+            n += 1;
+            continue;
+        }
+        let Some(kp) = kp.as_ref() else {
+            return Err("live payouts need payout_contract and payout_key_file".into());
+        };
+        let Some(contract) = contract else {
+            return Err("live payouts need payout_contract and payout_key_file".into());
+        };
+        let info = pool.rpc.chain_info().map_err(|e| e.to_string())?;
+        let height = info
+            .get("best_height")
+            .and_then(Value::as_u64)
+            .ok_or("chainInfo.best_height")?;
+        let nonce = sender_next_nonce(pool, kp)?;
+        let items = items_from_group(g);
+        let batch_id = pool.store.begin_payout_batch(
+            nonce,
+            height.saturating_add(120),
+            &items,
+            Pool::now(),
+        )?;
+        let built = match build_payout_tx(pool, kp, contract, batch_id, g, Some(nonce)) {
+            Ok(b) => b,
+            Err(e) => {
+                pool.store.refund_batch(batch_id)?;
+                return Err(e);
+            }
+        };
+        pool.store
+            .attach_signed_tx(batch_id, &built.txid, &built.hex_tx)?;
+        match pool.rpc.send_raw(&built.hex_tx) {
+            Ok(_) => {
+                pool.store.mark_batch_pending(batch_id)?;
+                eprintln!(
+                    "payout broadcast batch {batch_id} txid={} nonce={}",
+                    built.txid, built.nonce
+                );
+            }
+            Err(e) => {
+                eprintln!("payout broadcast batch {batch_id}: {e}");
+            }
+        }
+        if let Ok(Some(status)) = receipt_status(pool, &built.txid)
+            && status == "success"
+        {
+            pool.store.confirm_batch(batch_id)?;
+        }
+        n += 1;
+        // One unresolved live batch at a time.
+        if pool.store.pending_batch()?.is_some() {
+            break;
+        }
+    }
+    Ok(n)
 }
 
-/// Best-effort SSE reader: returns the latest head height when an event arrives.
-pub fn poll_tip(rpc: &RpcClient) -> Result<u64, String> {
+/// Best-effort chain tip: height and block id.
+pub fn poll_tip(rpc: &RpcClient) -> Result<(u64, String), String> {
     let info = rpc.chain_info().map_err(|e| e.to_string())?;
-    info.get("best_height")
+    let height = info
+        .get("best_height")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "chainInfo.best_height".into())
+        .ok_or_else(|| "chainInfo.best_height".to_string())?;
+    let id = info
+        .get("best_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "chainInfo.best_id".to_string())?
+        .to_string();
+    Ok((height, id))
 }
 
 /// Read SSE until a head height is parsed, with a short timeout handled by the caller.
-pub fn read_sse_height(events_url: &str) -> Result<u64, String> {
+pub fn read_sse_tip(events_url: &str) -> Result<(u64, Option<String>), String> {
     let ep = bbc_pool_protocol::rpc::parse_loopback_url(events_url).map_err(|e| e.to_string())?;
     let addr = *ep.addrs.first().ok_or("no sse addr")?;
     let mut stream =
@@ -691,7 +1151,12 @@ pub fn read_sse_height(events_url: &str) -> Result<u64, String> {
                 && v.get("type").and_then(Value::as_str).unwrap_or("head") == "head"
                 && let Some(h) = v.get("height").and_then(Value::as_u64)
             {
-                return Ok(h);
+                let id = v
+                    .get("id")
+                    .or_else(|| v.get("hash"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                return Ok((h, id));
             }
         }
         let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
@@ -702,5 +1167,92 @@ pub fn read_sse_height(events_url: &str) -> Result<u64, String> {
         if leftover.len() > 1024 * 1024 || decoded.len() > 1024 * 1024 {
             return Err("sse buffer".into());
         }
+    }
+}
+
+/// Back-compat alias used by older call sites.
+pub fn read_sse_height(events_url: &str) -> Result<u64, String> {
+    read_sse_tip(events_url).map(|(h, _)| h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bbc_crypto::Address;
+    use bbc_pool_protocol::difficulty::share_target;
+
+    #[test]
+    fn authorize_rejects_zero_and_contract() {
+        let zero = encode_mainnet(&Address([0u8; 32]));
+        let contract = encode_mainnet(&Address([0x99; 32]));
+        let honest = encode_mainnet(&Address([0x42; 32]));
+        assert!(authorize_miner(&zero, Some(&contract)).is_err());
+        assert!(authorize_miner(&contract, Some(&contract)).is_err());
+        assert_eq!(authorize_miner(&honest, Some(&contract)).unwrap(), honest);
+    }
+
+    #[test]
+    fn authorize_canonicalizes() {
+        let honest = encode_mainnet(&Address([0x42; 32]));
+        let (decoded, canonical) = canonical_mainnet(&honest).unwrap();
+        assert_eq!(canonical, honest);
+        assert_eq!(
+            authorize_miner(&honest, None).unwrap(),
+            encode_mainnet(&decoded)
+        );
+    }
+
+    #[test]
+    fn mix_must_be_32_bytes() {
+        assert!(parse_mix("00").is_err());
+        assert!(parse_mix(&"11".repeat(32)).is_ok());
+        assert!(parse_mix("zz").is_err());
+    }
+
+    #[test]
+    fn grace_accepts_previous_difficulty() {
+        // A hash that meets difficulty 1 but not difficulty 4.
+        let easy = share_target(1).0;
+        let hard = share_target(4).0;
+        let value = hard.saturating_add(bbc_types::U256::from(1u64));
+        assert!(value <= easy);
+        assert!(credited_difficulty(value, 4, None).is_none());
+        assert_eq!(credited_difficulty(value, 4, Some(1)), Some(1));
+        assert_eq!(credited_difficulty(hard, 4, Some(1)), Some(4));
+    }
+
+    #[test]
+    fn connection_limiter_caps_global_and_ip() {
+        let lim = ConnLimiter::new(2, 1);
+        let a = IpAddr::from([127, 0, 0, 1]);
+        let b = IpAddr::from([127, 0, 0, 2]);
+        assert!(lim.try_acquire(a));
+        assert!(!lim.try_acquire(a));
+        assert!(lim.try_acquire(b));
+        assert!(!lim.try_acquire(IpAddr::from([127, 0, 0, 3])));
+        lim.release(a);
+        assert!(lim.try_acquire(a));
+    }
+
+    #[test]
+    fn canonical_block_requires_matching_id_and_coinbase() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let id = "aa".repeat(32);
+        let ok = json!({
+            "id": id,
+            "coinbase": { "outputs": [{ "address": payout, "amount": "1" }] }
+        });
+        assert!(canonical_match(&ok, &id, &payout));
+        let bad_id = json!({
+            "id": "bb".repeat(32),
+            "coinbase": { "outputs": [{ "address": payout, "amount": "1" }] }
+        });
+        assert!(!canonical_match(&bad_id, &id, &payout));
+        let other = encode_mainnet(&Address([0x43; 32]));
+        let bad_cb = json!({
+            "id": id,
+            "coinbase": { "outputs": [{ "address": other, "amount": "1" }] }
+        });
+        assert!(!canonical_match(&bad_cb, &id, &payout));
     }
 }

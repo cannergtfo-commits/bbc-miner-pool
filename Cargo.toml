@@ -41,6 +41,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 toml = "0.8"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

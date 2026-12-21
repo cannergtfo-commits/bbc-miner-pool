@@ -33,8 +33,10 @@ pub fn partition(prefix: u32) -> NonceRange {
 }
 
 /// Whether `nonce` belongs to `range`.
+///
+/// Uses subtraction so the final partition still includes `u64::MAX`.
 pub fn contains(range: NonceRange, nonce: u64) -> bool {
-    nonce >= range.start && nonce < range.start.saturating_add(range.count)
+    nonce >= range.start && nonce.saturating_sub(range.start) < range.count
 }
 
 /// Extract the 24-bit prefix of a nonce.
@@ -59,5 +61,13 @@ mod tests {
         assert!(contains(b, 1 << 40));
         assert_eq!(prefix_of(b.start + 7), 1);
         assert_eq!(partition(PREFIX_COUNT).prefix, 0);
+    }
+
+    #[test]
+    fn final_partition_includes_u64_max() {
+        let last = partition(PREFIX_COUNT - 1);
+        assert!(contains(last, u64::MAX));
+        assert!(contains(last, last.start));
+        assert!(!contains(last, last.start - 1));
     }
 }

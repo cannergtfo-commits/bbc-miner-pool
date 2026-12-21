@@ -58,11 +58,11 @@ A clean tree at this revision produces:
 - `bbc_code_hash=833077c038d5368741208806bfdeec451714e74c7db418d7270189c1ceff8d84`
 - declared memory maximum 64 pages
 
-`distribute` arguments are `batch_id u64 LE` followed by packed `(recipient [32], amount u128 LE)` records. The list must be non-empty, amounts non-zero, addresses neither zero nor the contract itself, the checked sum must equal the attached value, and there must be no trailing bytes. A successful call emits `PayoutBatch`.
+`distribute` arguments are `batch_id u64 LE` followed by packed `(recipient [32], amount u128 LE)` records. The list must be non-empty, amounts non-zero, addresses neither zero nor the contract itself, the checked sum must equal the attached value, and there must be no trailing bytes. A successful call emits `PayoutBatch`. Duplicate recipients are merged on the server and CLI before encoding. Never send native BBC directly to the contract address: the contract is adminless and has no sweep, so unsolicited transfers are stranded. Fund payouts only by attaching value to `distribute`.
 
 ## Deploy flow
 
-Keys are read from a file only (32 raw bytes or 64 hex digits). The CLI defaults to dry-run: it fetches `bbc_chainInfo`, `bbc_getAccount`, and `bbc_estimateFee`, builds and signs the transaction, then calls `bbc_simulate` and requires `ok == true` and `status == "success"`. It prints gas used and `storage_deposit_needed`. Pass `--broadcast` to call `bbc_sendRawTransaction`.
+Keys are read from a file only (32 raw bytes or 64 hex digits). On Unix the key file must be mode `0600` (no group or world bits). The CLI defaults to dry-run: it fetches `bbc_chainInfo`, `bbc_getAccount`, and `bbc_estimateFee`, builds and signs the transaction, then calls `bbc_simulate` and requires `ok == true` and `status == "success"`. It prints gas used and `storage_deposit_needed`. Pass `--broadcast` to call `bbc_sendRawTransaction`. `--dry-run` and `--broadcast` cannot be combined.
 
 ```sh
 # print the bbc1 address for a local seed file
@@ -102,17 +102,18 @@ cargo run -p bbc-pool-server -- --config pool.toml
 
 The server:
 
-- follows SSE `GET /v1/events` and falls back to polling `bbc_chainInfo`
-- calls `bbc_getWork` only when the tip moves, so the node's 64-template cache is not thrashed
+- polls `bbc_chainInfo` for `best_height` and `best_id` (SSE `GET /v1/events` remains available) so same-height reorgs refresh work
+- calls `bbc_getWork` only when the tip height or tip hash moves, so the node's 64-template cache is not thrashed
 - speaks Stratum-v1 as newline-delimited JSON-RPC over TCP, or TLS when `tls_cert` and `tls_key` are set (`mining.subscribe`, `mining.authorize`, `mining.notify`, `mining.set_difficulty`, `mining.submit`)
-- validates `bbc1…` payout addresses on authorize
+- caps Stratum connections globally and per IP, enforces auth/idle timeouts, and bounds line size
+- validates `bbc1…` payout addresses on authorize, rejecting the zero address and the payout contract
 - checks shares with `bbc-pow` (ProgPoW light cache only; the pool never builds the ~3 GiB DAG)
-- deduplicates `(template, nonce)` and submits full-target solutions with `bbc_submitWork`
+- validates mix/PoW before recording `(template, nonce)` and submits full-target solutions with `bbc_submitWork`
 - stores workers, shares, rounds/blocks, and PPLNS credits in SQLite
-- waits 120 blocks before marking balances payable
+- verifies each found block with `bbc_getBlock` before the 120-block maturity credit becomes payable; orphaned blocks are reversed and never paid from reserves
 - exposes read-only JSON at `GET /stats`
 
-Payouts default to dry-run (`dry_run_payouts = true`). When a contract address and key file are configured, each batch is simulated with `bbc_simulate` and must report `ok` and `status == "success"`. Live payouts (`dry_run_payouts = false`) broadcast only after that simulation succeeds, then wait for a successful receipt before marking balances paid. Do not put seed material in the config file itself.
+Payouts default to dry-run (`dry_run_payouts = true`). Dry-run does not increment the persisted batch id. When a contract address and key file are configured, each batch is simulated with `bbc_simulate` and must report `ok` and `status == "success"`. Live payouts (`dry_run_payouts = false`) persist the in-flight batch (batch id, nonce, recipients, txid, signed tx) before `bbc_sendRawTransaction`, then reconcile that batch against `bbc_getReceipt` / `bbc_getTransaction` / the sender nonce before creating another. Balances move from payable to pending in one SQLite transaction and from pending to paid only after a successful receipt. Invalid recipients are quarantined so they cannot stall honest miners. Do not put seed material in the config file itself.
 
 ## Miner
 

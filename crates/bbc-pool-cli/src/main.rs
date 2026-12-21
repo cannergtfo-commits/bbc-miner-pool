@@ -1,12 +1,18 @@
 //! Offline transaction builder for beta mainnet. Keys are read from files only.
-//! Default is `--dry-run`; `--broadcast` is required to call `bbc_sendRawTransaction`.
+//! Default is dry-run; `--broadcast` is required to call `bbc_sendRawTransaction`.
+//! `--dry-run` and `--broadcast` are mutually exclusive.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod keys;
 mod txbuild;
 
-use bbc_pool_protocol::payout::{Payout, encode_distribute, total_amount};
+use bbc_pool_protocol::payout::{Payout, aggregate_payouts, encode_distribute, total_amount};
 use bbc_pool_protocol::rpc::{RpcClient, require_simulate_success};
-use bbc_pool_protocol::{MAINNET_CHAIN_ID, MAINNET_GENESIS_ID, decode_mainnet, encode_mainnet};
+use bbc_pool_protocol::{
+    MAINNET_CHAIN_ID, MAINNET_GENESIS_ID, canonical_mainnet, decode_mainnet, encode_mainnet,
+    is_zero_address,
+};
 use bbc_types::Hash32;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -25,11 +31,11 @@ struct Cli {
     /// Path to a 32-byte seed file (raw or 64 hex digits). Never pass a key on argv.
     #[arg(long, global = true)]
     key_file: Option<PathBuf>,
-    /// Simulate only (default).
-    #[arg(long, global = true, default_value_t = true)]
+    /// Simulate only. Conflicts with `--broadcast`. Default when neither flag is set.
+    #[arg(long, global = true, conflicts_with = "broadcast")]
     dry_run: bool,
     /// Broadcast via bbc_sendRawTransaction. Required to leave dry-run.
-    #[arg(long, global = true, default_value_t = false)]
+    #[arg(long, global = true, conflicts_with = "dry_run")]
     broadcast: bool,
     #[command(subcommand)]
     cmd: Command,
@@ -77,6 +83,9 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    if cli.dry_run && cli.broadcast {
+        return Err("--dry-run and --broadcast are mutually exclusive".into());
+    }
     let live = cli.broadcast;
     if live {
         eprintln!(
@@ -114,7 +123,10 @@ fn run() -> Result<(), String> {
             let path = cli.key_file.ok_or("--key-file is required")?;
             let kp = keys::load_keypair(&path)?;
             let contract = decode_mainnet(&contract).map_err(|e| e.to_string())?;
-            let list = load_payouts(&payouts)?;
+            if is_zero_address(&contract) {
+                return Err("contract must not be the zero address".into());
+            }
+            let list = load_payouts(&payouts, &contract)?;
             payout(&cli.rpc, &kp, contract, batch_id, &list, gas_limit, live)
         }
     }
@@ -128,7 +140,7 @@ fn parse_b32(s: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "salt must be 32 bytes".to_string())
 }
 
-fn load_payouts(path: &PathBuf) -> Result<Vec<Payout>, String> {
+fn load_payouts(path: &PathBuf, contract: &bbc_crypto::Address) -> Result<Vec<Payout>, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read payouts: {e}"))?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| format!("payouts json: {e}"))?;
     let arr = v.as_array().ok_or("payouts must be a JSON array")?;
@@ -142,12 +154,19 @@ fn load_payouts(path: &PathBuf) -> Result<Vec<Payout>, String> {
             .get("amount")
             .and_then(Value::as_str)
             .ok_or("payout.amount must be a decimal string")?;
+        let (to, _) = canonical_mainnet(addr).map_err(|e| e.to_string())?;
+        if is_zero_address(&to) {
+            return Err("payout recipient must not be the zero address".into());
+        }
+        if to == *contract {
+            return Err("payout recipient must not be the payout contract".into());
+        }
         out.push(Payout {
-            to: decode_mainnet(addr).map_err(|e| e.to_string())?,
+            to,
             amount: amount.parse().map_err(|_| "bad amount")?,
         });
     }
-    Ok(out)
+    aggregate_payouts(&out).map_err(|e| e.to_string())
 }
 
 fn verify_mainnet(info: &Value) -> Result<(u64, Hash32), String> {
@@ -317,8 +336,9 @@ fn payout(
         .estimate_fee(Some(gas_limit), None)
         .map_err(|e| e.to_string())?;
     let (max_fee, tip) = fees_from(&est)?;
-    let args = encode_distribute(batch_id, list).map_err(|e| e.to_string())?;
-    let value = total_amount(list).map_err(|e| e.to_string())?;
+    let list = aggregate_payouts(list).map_err(|e| e.to_string())?;
+    let args = encode_distribute(batch_id, &list).map_err(|e| e.to_string())?;
+    let value = total_amount(&list).map_err(|e| e.to_string())?;
     let body = build_call(
         sender,
         nonce,
@@ -337,4 +357,23 @@ fn payout(
     let sim = rpc.simulate(&hex_tx).map_err(|e| e.to_string())?;
     report_sim(&sim)?;
     maybe_broadcast(&rpc, &hex_tx, live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn dry_run_and_broadcast_conflict() {
+        let err = Cli::try_parse_from(["bbc-pool-cli", "--dry-run", "--broadcast", "address"]);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn default_is_not_live() {
+        let cli = Cli::try_parse_from(["bbc-pool-cli", "address"]).unwrap();
+        assert!(!cli.broadcast);
+        assert!(!cli.dry_run);
+    }
 }

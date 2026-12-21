@@ -246,6 +246,11 @@ impl RpcClient {
         self.call("bbc_getReceipt", json!({ "txid": txid }))
     }
 
+    /// `bbc_getTransaction`.
+    pub fn get_transaction(&self, txid: &str) -> Result<Value, RpcError> {
+        self.call("bbc_getTransaction", json!({ "txid": txid }))
+    }
+
     /// `bbc_getBlock`.
     pub fn get_block(&self, id_or_height: Value) -> Result<Value, RpcError> {
         self.call("bbc_getBlock", json!({ "id_or_height": id_or_height }))

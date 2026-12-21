@@ -1,5 +1,6 @@
 //! Pool server configuration.
 
+use bbc_pool_protocol::{canonical_mainnet, is_zero_address};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,27 @@ pub struct Config {
     /// Fallback poll interval when SSE is down (ms).
     #[serde(default = "default_poll")]
     pub poll_ms: u64,
+    /// Global Stratum connection cap.
+    #[serde(default = "default_max_conn")]
+    pub max_connections: usize,
+    /// Per-IP Stratum connection cap.
+    #[serde(default = "default_max_conn_ip")]
+    pub max_connections_per_ip: usize,
+    /// Seconds allowed to authorize after connect.
+    #[serde(default = "default_auth_timeout")]
+    pub auth_timeout_secs: u64,
+    /// Seconds of inactivity before disconnect.
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
+    /// Maximum Stratum line / buffer size in bytes.
+    #[serde(default = "default_line")]
+    pub max_line_bytes: usize,
+    /// Maximum remembered `(template, nonce)` pairs per job.
+    #[serde(default = "default_seen")]
+    pub max_seen_shares: usize,
+    /// Maximum miners returned by `GET /stats`.
+    #[serde(default = "default_stats_miners")]
+    pub stats_miner_limit: u64,
 }
 
 fn default_rpc() -> String {
@@ -84,11 +106,64 @@ fn default_window() -> u64 {
 fn default_poll() -> u64 {
     2_000
 }
+fn default_max_conn() -> usize {
+    2_048
+}
+fn default_max_conn_ip() -> usize {
+    32
+}
+fn default_auth_timeout() -> u64 {
+    15
+}
+fn default_idle_timeout() -> u64 {
+    300
+}
+fn default_line() -> usize {
+    16 * 1024
+}
+fn default_seen() -> usize {
+    65_536
+}
+fn default_stats_miners() -> u64 {
+    500
+}
 
 impl Config {
-    /// Load TOML.
+    /// Load TOML and validate addresses and bounds.
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("read config: {e}"))?;
-        toml::from_str(&raw).map_err(|e| format!("parse config: {e}"))
+        let mut cfg: Self = toml::from_str(&raw).map_err(|e| format!("parse config: {e}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Check payout addresses and DoS bounds.
+    pub fn validate(&mut self) -> Result<(), String> {
+        let (payout, canonical) =
+            canonical_mainnet(&self.payout_address).map_err(|e| e.to_string())?;
+        if is_zero_address(&payout) {
+            return Err("payout_address must not be the zero address".into());
+        }
+        self.payout_address = canonical;
+        if let Some(c) = &self.payout_contract {
+            let (contract, canonical) = canonical_mainnet(c).map_err(|e| e.to_string())?;
+            if is_zero_address(&contract) {
+                return Err("payout_contract must not be the zero address".into());
+            }
+            if contract == payout {
+                return Err("payout_contract must not equal payout_address".into());
+            }
+            self.payout_contract = Some(canonical);
+        }
+        if self.max_connections == 0 || self.max_connections_per_ip == 0 {
+            return Err("connection caps must be at least 1".into());
+        }
+        if self.max_line_bytes < 1024 || self.max_line_bytes > 64 * 1024 {
+            return Err("max_line_bytes must be between 1 KiB and 64 KiB".into());
+        }
+        if self.auth_timeout_secs == 0 || self.idle_timeout_secs == 0 {
+            return Err("auth and idle timeouts must be at least 1 second".into());
+        }
+        Ok(())
     }
 }

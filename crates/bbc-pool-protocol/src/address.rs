@@ -18,6 +18,17 @@ pub fn encode_mainnet(addr: &Address) -> String {
     addr.encode(Network::Mainnet)
 }
 
+/// Decode and re-encode so stored keys always use the canonical lowercase form.
+pub fn canonical_mainnet(s: &str) -> Result<(Address, String), bbc_crypto::CryptoError> {
+    let addr = decode_mainnet(s)?;
+    Ok((addr, encode_mainnet(&addr)))
+}
+
+/// Whether `addr` is the all-zero address rejected by `pool-payout`.
+pub fn is_zero_address(addr: &Address) -> bool {
+    addr.0 == [0u8; 32]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29,5 +40,16 @@ mod tests {
         assert!(s.starts_with("bbc1"));
         assert_eq!(decode_mainnet(&s).unwrap(), a);
         assert!(decode_mainnet("tbbc1qqqq").is_err());
+    }
+
+    #[test]
+    fn canonical_roundtrip_and_zero() {
+        let a = Address([0x42; 32]);
+        let s = encode_mainnet(&a);
+        let (decoded, canonical) = canonical_mainnet(&s).unwrap();
+        assert_eq!(decoded, a);
+        assert_eq!(canonical, s);
+        assert!(is_zero_address(&Address([0u8; 32])));
+        assert!(!is_zero_address(&a));
     }
 }
