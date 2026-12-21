@@ -120,17 +120,19 @@ Payouts default to dry-run (`dry_run_payouts = true`). Dry-run does not incremen
 
 ```sh
 cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend cpu
+cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend opencl --device 0
 ```
 
-The miner authorizes with the payout address, mines only its assigned nonce partition, and submits shares. `--backend cuda` / `--backend opencl` select the GPU trait; this tree ships the trait and a stub so `bbc-miner-gpu` CUDA/OpenCL kernels can be plugged in without changing the Stratum client. TLS is enabled with `--tls` (optional `--tls-ca pool.crt` to pin a certificate).
+The miner authorizes with the payout address, mines only its assigned nonce partition, and submits shares. `--backend opencl` (the default of `bbc-pool-miner-ui`) runs the same ProgPoW 0.9.4 OpenCL kernel as `bbc-miner`: the device scans `[nonce_start, nonce_start + nonce_count)` against the share target, and every hit is re-verified with `bbc-pow` before `mining.submit`. OpenCL is loaded at runtime (`opencl3` with the `dynamic` feature), so the build does not need NVIDIA or AMD SDK headers. If no driver is installed the miner says so and CPU mining still works. `--backend cuda` is optional (`--features cuda`) and off by default. TLS is enabled with `--tls` (optional `--tls-ca pool.crt` to pin a certificate).
 
 Desktop UI (same visual family as `bbc-miner-ui`):
 
 ```sh
+cargo build --release -p bbc-pool-miner-ui
 cargo run -p bbc-pool-miner-ui -- --no-browser
 ```
 
-The UI defaults to `pool.blazarforce.net:3333`, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console.
+On Windows the same command is `cargo build --release -p bbc-pool-miner-ui`. Settings live in `%APPDATA%\bbc-pool-miner` (or `%USERPROFILE%\AppData\Roaming\bbc-pool-miner`). The UI lists detected OpenCL GPUs by device index and starts the miner with `--backend opencl --device <idx>`. It defaults to `pool.blazarforce.net:3333`, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console. The first GPU job builds the epoch DAG (about 3 GB of GPU memory).
 
 ## Dashboard
 
