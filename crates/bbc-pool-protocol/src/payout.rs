@@ -15,6 +15,9 @@ pub struct Payout {
 }
 
 /// Merge duplicate recipients and reject the zero address. Order is by address bytes.
+///
+/// The 1,365-recipient cap is enforced by [`encode_distribute`], not here, so callers
+/// can aggregate a full payable set and then split it across transactions.
 pub fn aggregate_payouts(payouts: &[Payout]) -> Result<Vec<Payout>, &'static str> {
     let mut acc = std::collections::BTreeMap::<[u8; 32], u128>::new();
     for p in payouts {
@@ -30,9 +33,6 @@ pub fn aggregate_payouts(payouts: &[Payout]) -> Result<Vec<Payout>, &'static str
     if acc.is_empty() {
         return Err("empty payout batch");
     }
-    if acc.len() > MAX_RECIPIENTS {
-        return Err("too many recipients");
-    }
     Ok(acc
         .into_iter()
         .map(|(to, amount)| Payout {
@@ -45,6 +45,9 @@ pub fn aggregate_payouts(payouts: &[Payout]) -> Result<Vec<Payout>, &'static str
 /// Encode `batch_id ‖ (recipient ‖ amount)*` after recipient aggregation.
 pub fn encode_distribute(batch_id: u64, payouts: &[Payout]) -> Result<Vec<u8>, &'static str> {
     let payouts = aggregate_payouts(payouts)?;
+    if payouts.len() > MAX_RECIPIENTS {
+        return Err("too many recipients");
+    }
     let mut out = Vec::with_capacity(8 + payouts.len() * 48);
     out.extend_from_slice(&batch_id.to_le_bytes());
     let mut sum = 0u128;
@@ -99,5 +102,27 @@ mod tests {
         assert_eq!(merged[0].amount, 9);
         let b = encode_distribute(1, &p).unwrap();
         assert_eq!(b.len(), 8 + 48);
+    }
+
+    #[test]
+    fn aggregate_allows_more_than_one_tx() {
+        let mut p = Vec::new();
+        for i in 0..(MAX_RECIPIENTS + 1) {
+            let mut to = [0u8; 32];
+            to[0] = (i % 256) as u8;
+            to[1] = (i / 256) as u8;
+            to[2] = 1;
+            p.push(Payout {
+                to: Address(to),
+                amount: 1,
+            });
+        }
+        let merged = aggregate_payouts(&p).unwrap();
+        assert_eq!(merged.len(), MAX_RECIPIENTS + 1);
+        assert_eq!(
+            encode_distribute(1, &merged).unwrap_err(),
+            "too many recipients"
+        );
+        assert!(encode_distribute(1, &merged[..MAX_RECIPIENTS]).is_ok());
     }
 }

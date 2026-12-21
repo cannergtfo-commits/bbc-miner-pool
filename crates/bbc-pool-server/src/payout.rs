@@ -128,4 +128,23 @@ mod tests {
         assert_eq!(b[0].len(), 1);
         assert_eq!(b[0][0].amount, 9);
     }
+
+    #[test]
+    fn splits_above_max_recipients() {
+        let mut rows = Vec::new();
+        for i in 0..(MAX_RECIPIENTS + 1) {
+            let mut a = [0u8; 32];
+            a[0] = (i % 256) as u8;
+            a[1] = (i / 256) as u8;
+            a[2] = 1;
+            rows.push((encode_mainnet(&Address(a)), 10));
+        }
+        let (b, q) = batches(&rows, None).unwrap();
+        assert!(q.is_empty());
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].len(), MAX_RECIPIENTS);
+        assert_eq!(b[1].len(), 1);
+        let total: usize = b.iter().map(Vec::len).sum();
+        assert_eq!(total, MAX_RECIPIENTS + 1);
+    }
 }

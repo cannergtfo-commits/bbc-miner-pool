@@ -760,6 +760,37 @@ struct BuiltPayout {
     hex_tx: String,
     txid: String,
     nonce: u64,
+    valid_until: u64,
+}
+
+/// Confirmations window used for both the persisted batch and the signed transaction.
+pub fn payout_valid_until(height: u64) -> u64 {
+    height.saturating_add(120)
+}
+
+/// How a payout receipt should be treated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptDecision {
+    /// Included and succeeded.
+    Confirm,
+    /// Included and failed (`failed`, `reverted`, `out_of_gas`, …).
+    Refund,
+    /// Missing, empty, or still pending.
+    Wait,
+}
+
+/// Classify a `bbc_getReceipt` status. Any non-success terminal status refunds.
+pub fn classify_receipt(status: Option<&str>) -> ReceiptDecision {
+    match status {
+        Some("success") => ReceiptDecision::Confirm,
+        Some("") | Some("pending") | None => ReceiptDecision::Wait,
+        Some(_) => ReceiptDecision::Refund,
+    }
+}
+
+/// Rebroadcast only for live payouts when the node does not already know the tx.
+pub fn may_rebroadcast(live: bool, tx_known: bool) -> bool {
+    live && !tx_known
 }
 
 fn build_payout_tx(
@@ -769,6 +800,7 @@ fn build_payout_tx(
     batch_id: u64,
     list: &[Payout],
     nonce_override: Option<u64>,
+    valid_until: u64,
 ) -> Result<BuiltPayout, String> {
     let info = pool.rpc.chain_info().map_err(|e| e.to_string())?;
     let chain_id = info
@@ -785,10 +817,6 @@ fn build_payout_tx(
     if genesis_s != MAINNET_GENESIS_ID {
         return Err("genesis mismatch".into());
     }
-    let height = info
-        .get("best_height")
-        .and_then(Value::as_u64)
-        .ok_or("chainInfo.best_height")?;
     let genesis = parse_genesis(genesis_s)?;
     let sender = sign::address(kp);
     let acct = pool
@@ -811,7 +839,6 @@ fn build_payout_tx(
     let (max_fee, tip) = fees_from(&est)?;
     let args = encode_distribute(batch_id, list).map_err(|e| e.to_string())?;
     let value = total_amount(list).map_err(|e| e.to_string())?;
-    let valid_until = height.saturating_add(120);
     let body = TxBody {
         chain_id: MAINNET_CHAIN_ID,
         sender,
@@ -844,6 +871,7 @@ fn build_payout_tx(
         hex_tx,
         txid,
         nonce,
+        valid_until,
     })
 }
 
@@ -898,19 +926,24 @@ fn reconcile_batch(
     pool: &Pool,
     kp: Option<&bbc_crypto::sig::signing::MlDsa65Keypair>,
     batch: &PayoutBatch,
+    live: bool,
 ) -> Result<bool, String> {
     if let Some(txid) = batch.txid.as_deref() {
-        if let Some(status) = receipt_status(pool, txid)? {
-            if status == "success" {
+        match classify_receipt(receipt_status(pool, txid)?.as_deref()) {
+            ReceiptDecision::Confirm => {
                 pool.store.confirm_batch(batch.batch_id)?;
                 eprintln!("payout batch {} confirmed txid={txid}", batch.batch_id);
                 return Ok(true);
             }
-            if status == "failed" {
+            ReceiptDecision::Refund => {
                 pool.store.refund_batch(batch.batch_id)?;
-                eprintln!("payout batch {} failed; balances refunded", batch.batch_id);
+                eprintln!(
+                    "payout batch {} failed on-chain; balances refunded",
+                    batch.batch_id
+                );
                 return Ok(true);
             }
+            ReceiptDecision::Wait => {}
         }
         let height = best_height(pool)?;
         let known = tx_known(pool, txid)?;
@@ -922,7 +955,9 @@ fn reconcile_batch(
             );
             return Ok(true);
         }
-        if !known && let Some(hex_tx) = batch.signed_tx.as_deref() {
+        if may_rebroadcast(live, known)
+            && let Some(hex_tx) = batch.signed_tx.as_deref()
+        {
             match pool.rpc.send_raw(hex_tx) {
                 Ok(_) => {
                     pool.store.mark_batch_pending(batch.batch_id)?;
@@ -992,7 +1027,12 @@ pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
                     pending.batch_id,
                     &list,
                     Some(pending.sender_nonce),
+                    pending.valid_until,
                 )?;
+                if built.valid_until != pending.valid_until {
+                    pool.store.refund_batch(pending.batch_id)?;
+                    return Err("payout valid_until mismatch".into());
+                }
                 pool.store
                     .attach_signed_tx(pending.batch_id, &built.txid, &built.hex_tx)?;
                 if live {
@@ -1006,7 +1046,7 @@ pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
             }
         }
         if let Some(still) = pool.store.pending_batch()? {
-            let resolved = reconcile_batch(pool, kp.as_ref(), &still)?;
+            let resolved = reconcile_batch(pool, kp.as_ref(), &still, live)?;
             if !resolved {
                 return Ok(0);
             }
@@ -1037,7 +1077,20 @@ pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
                 total_amount(g).unwrap_or(0)
             );
             if let (Some(contract), Some(kp)) = (contract, kp.as_ref()) {
-                let _ = build_payout_tx(pool, kp, contract, batch_id, g, None)?;
+                let info = pool.rpc.chain_info().map_err(|e| e.to_string())?;
+                let height = info
+                    .get("best_height")
+                    .and_then(Value::as_u64)
+                    .ok_or("chainInfo.best_height")?;
+                let _ = build_payout_tx(
+                    pool,
+                    kp,
+                    contract,
+                    batch_id,
+                    g,
+                    None,
+                    payout_valid_until(height),
+                )?;
             }
             n += 1;
             continue;
@@ -1055,19 +1108,22 @@ pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
             .ok_or("chainInfo.best_height")?;
         let nonce = sender_next_nonce(pool, kp)?;
         let items = items_from_group(g);
-        let batch_id = pool.store.begin_payout_batch(
-            nonce,
-            height.saturating_add(120),
-            &items,
-            Pool::now(),
-        )?;
-        let built = match build_payout_tx(pool, kp, contract, batch_id, g, Some(nonce)) {
+        let valid_until = payout_valid_until(height);
+        let batch_id = pool
+            .store
+            .begin_payout_batch(nonce, valid_until, &items, Pool::now())?;
+        let built = match build_payout_tx(pool, kp, contract, batch_id, g, Some(nonce), valid_until)
+        {
             Ok(b) => b,
             Err(e) => {
                 pool.store.refund_batch(batch_id)?;
                 return Err(e);
             }
         };
+        if built.valid_until != valid_until {
+            pool.store.refund_batch(batch_id)?;
+            return Err("payout valid_until mismatch".into());
+        }
         pool.store
             .attach_signed_tx(batch_id, &built.txid, &built.hex_tx)?;
         match pool.rpc.send_raw(&built.hex_tx) {
@@ -1254,5 +1310,39 @@ mod tests {
             "coinbase": { "outputs": [{ "address": other, "amount": "1" }] }
         });
         assert!(!canonical_match(&bad_cb, &id, &payout));
+    }
+
+    #[test]
+    fn receipt_failures_are_terminal() {
+        assert_eq!(classify_receipt(Some("success")), ReceiptDecision::Confirm);
+        assert_eq!(classify_receipt(Some("pending")), ReceiptDecision::Wait);
+        assert_eq!(classify_receipt(None), ReceiptDecision::Wait);
+        for status in [
+            "failed",
+            "reverted",
+            "out_of_gas",
+            "storage_deposit_limit",
+            "vault_failed",
+        ] {
+            assert_eq!(
+                classify_receipt(Some(status)),
+                ReceiptDecision::Refund,
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_does_not_rebroadcast() {
+        assert!(may_rebroadcast(true, false));
+        assert!(!may_rebroadcast(true, true));
+        assert!(!may_rebroadcast(false, false));
+        assert!(!may_rebroadcast(false, true));
+    }
+
+    #[test]
+    fn payout_valid_until_is_height_plus_120() {
+        assert_eq!(payout_valid_until(10), 130);
+        assert_eq!(payout_valid_until(0), 120);
     }
 }

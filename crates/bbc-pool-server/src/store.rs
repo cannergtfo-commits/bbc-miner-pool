@@ -181,6 +181,77 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         }
+        Self::migrate_credits(conn)?;
+        Ok(())
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> Result<bool, String> {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+                params![table, column],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    /// Add `credits.block_id` when upgrading a 49c9485 database.
+    fn migrate_credits(conn: &Connection) -> Result<(), String> {
+        if !Self::table_exists(conn, "credits")? {
+            return Ok(());
+        }
+        if !Self::column_exists(conn, "credits", "block_id")? {
+            conn.execute(
+                "ALTER TABLE credits ADD COLUMN block_id TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        // Prefer a recorded canonical block id at the same height when one exists.
+        conn.execute(
+            "UPDATE credits SET block_id = (
+                 SELECT b.block_id FROM blocks b
+                 WHERE b.height = credits.height AND b.status != 'orphaned'
+                 LIMIT 1
+             )
+             WHERE block_id = ''
+               AND EXISTS (
+                 SELECT 1 FROM blocks b
+                 WHERE b.height = credits.height AND b.status != 'orphaned'
+               )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE credits SET block_id = 'legacy-' || height WHERE block_id = ''",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        // Old schemas allowed duplicate (height, address) credits after a same-height reorg.
+        conn.execute(
+            "DELETE FROM credits WHERE id NOT IN (
+                 SELECT MIN(id) FROM credits GROUP BY block_id, address
+             )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS credits_block_address
+             ON credits(block_id, address);",
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1163,6 +1234,64 @@ mod tests {
         s.prune_shares(100, 2).unwrap();
         let stats = s.stats(10).unwrap();
         assert_eq!(stats.shares, 2);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_credits_block_id() {
+        let dir = tmp("legacy-credits");
+        {
+            let conn = rusqlite::Connection::open(&dir).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE credits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    address TEXT NOT NULL,
+                    height INTEGER NOT NULL,
+                    amount TEXT NOT NULL,
+                    mature_at INTEGER NOT NULL,
+                    state TEXT NOT NULL
+                );
+                INSERT INTO credits(address, height, amount, mature_at, state)
+                VALUES ('bbc1a', 10, '50', 130, 'immature');
+                ",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&dir).unwrap();
+        let conn = rusqlite::Connection::open(&dir).unwrap();
+        let block_id: String = conn
+            .query_row(
+                "SELECT block_id FROM credits WHERE address='bbc1a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(block_id, "legacy-10");
+        let has_col: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('credits') WHERE name='block_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_col, 1);
+        drop(s);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn begin_payout_batch_keeps_caller_valid_until() {
+        let dir = tmp("valid-until");
+        let s = Store::open(&dir).unwrap();
+        s.set_payable_for_test("bbc1a", 10).unwrap();
+        let id = s
+            .begin_payout_batch(7, 250, &[("bbc1a".into(), 10)], 1)
+            .unwrap();
+        let pending = s.pending_batch().unwrap().unwrap();
+        assert_eq!(pending.batch_id, id);
+        assert_eq!(pending.valid_until, 250);
+        assert_eq!(pending.sender_nonce, 7);
         let _ = std::fs::remove_file(&dir);
     }
 }
