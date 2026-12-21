@@ -16,8 +16,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default public pool endpoint.
 pub const DEFAULT_POOL: &str = "pool.blazarforce.net:3333";
-/// Default inner-loop nonce batch.
+/// Default inner-loop nonce batch (CPU).
 pub const DEFAULT_BATCH: u64 = 32;
+/// Nonces per OpenCL/CUDA search.
+///
+/// Large enough for one GPU launch, and small enough that a difficulty-1 target (every
+/// hash is a share) cannot fill the kernel's 256-hit cap and stop the scan early. The
+/// OpenCL kernel records at most 4 hits per launch; the pool's vardiff raises difficulty
+/// until hits are rare enough that every one is kept and re-verified.
+pub const GPU_STEP: u64 = 1 << 20;
 /// Maximum CPU threads the engine accepts.
 pub const MAX_THREADS: usize = 256;
 /// Maximum worker-name length.
@@ -40,7 +47,7 @@ pub struct MinerConfig {
     pub backend: String,
     /// CPU threads (GPU ignores this).
     pub threads: usize,
-    /// GPU device index (reserved for `bbc-miner-gpu`).
+    /// GPU device index (`--device`, from OpenCL/CUDA enumeration).
     pub device: usize,
     /// Speak TLS to the pool.
     pub tls: bool,
@@ -360,14 +367,29 @@ pub fn run_session(
         ),
     );
 
-    if cfg.backend != "cpu" {
-        // Probe the GPU stub immediately so the UI can show a clear error.
-        let mut gpu = backend_from_name(&cfg.backend)?;
-        if let Err(e) = gpu.search(&Hash32([0u8; 32]), 0, 0, 1, bbc_types::U256::MAX) {
-            telemetry.set_error(&e);
-            return Err(e);
+    let gpu = if cfg.backend == "cpu" {
+        None
+    } else {
+        match backend_from_name(&cfg.backend, cfg.device) {
+            Ok(gpu) => {
+                telemetry.log(
+                    "info",
+                    "status",
+                    &format!(
+                        "Using {} device {} ({}). The first job builds the epoch DAG on the GPU.",
+                        cfg.backend,
+                        cfg.device,
+                        gpu.device_label()
+                    ),
+                );
+                Some(gpu)
+            }
+            Err(e) => {
+                telemetry.set_error(&e);
+                return Err(e);
+            }
         }
-    }
+    };
 
     let stream = TcpStream::connect(&cfg.pool).map_err(|e| format!("connect pool: {e}"))?;
     stream
@@ -378,9 +400,9 @@ pub fn run_session(
         .map_err(|e| e.to_string())?;
 
     let result = if cfg.tls {
-        run_tls(cfg, control.clone(), telemetry.clone(), stream)
+        run_tls(cfg, control.clone(), telemetry.clone(), stream, gpu)
     } else {
-        run_io(cfg, control.clone(), telemetry.clone(), stream)
+        run_io(cfg, control.clone(), telemetry.clone(), stream, gpu)
     };
     if let Err(e) = &result {
         if !control.stopped() {
@@ -398,6 +420,7 @@ fn run_tls(
     control: SessionControl,
     telemetry: Telemetry,
     stream: TcpStream,
+    gpu: Option<Box<dyn MineBackend>>,
 ) -> Result<(), String> {
     let tls_cfg = client_config(cfg.tls_ca.as_deref())?;
     let host = pool_host(&cfg.pool);
@@ -406,7 +429,7 @@ fn run_tls(
         .to_owned();
     let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
     let tls = rustls::StreamOwned::new(conn, stream);
-    run_io(cfg, control, telemetry, tls)
+    run_io(cfg, control, telemetry, tls, gpu)
 }
 
 struct JobState {
@@ -424,6 +447,7 @@ fn run_io<S: Read + Write>(
     control: SessionControl,
     telemetry: Telemetry,
     stream: S,
+    gpu: Option<Box<dyn MineBackend>>,
 ) -> Result<(), String> {
     let mut writer = stream;
     let user = format!("{}.{}", cfg.address, cfg.worker);
@@ -448,16 +472,12 @@ fn run_io<S: Read + Write>(
     telemetry.set_state("mining", "Authorized. Waiting for a job…");
     telemetry.log("ok", "status", "Authorized with the pool.");
 
-    let cpu = if cfg.backend == "cpu" {
+    let cpu = if gpu.is_none() {
         Some(CpuBackend::new()?)
     } else {
         None
     };
-    let threads = if cfg.backend == "cpu" {
-        cfg.threads.max(1)
-    } else {
-        1
-    };
+    let threads = if gpu.is_some() { 1 } else { cfg.threads.max(1) };
 
     let state = Arc::new(Mutex::new(JobState {
         difficulty: 1,
@@ -473,18 +493,40 @@ fn run_io<S: Read + Write>(
         Arc::new(Mutex::new(Vec::new()));
     let started = Instant::now();
     let stop = control.flag();
+    let worker_fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let mut workers = Vec::new();
-    if let Some(cpu) = cpu {
+    if let Some(gpu) = gpu {
+        let state = state.clone();
+        let hashes = hashes.clone();
+        let found = found.clone();
+        let stop = stop.clone();
+        let fatal = worker_fatal.clone();
+        workers.push(std::thread::spawn(move || {
+            worker_loop(gpu, 0, 1, GPU_STEP, state, hashes, found, stop, true, fatal);
+        }));
+    } else if let Some(cpu) = cpu {
         for t in 0..threads {
             let cpu = cpu.clone();
             let state = state.clone();
             let hashes = hashes.clone();
             let found = found.clone();
             let stop = stop.clone();
+            let fatal = worker_fatal.clone();
             let batch = cfg.batch;
             workers.push(std::thread::spawn(move || {
-                worker_loop(cpu, t, threads, batch, state, hashes, found, stop);
+                worker_loop(
+                    Box::new(cpu),
+                    t,
+                    threads,
+                    batch,
+                    state,
+                    hashes,
+                    found,
+                    stop,
+                    false,
+                    fatal,
+                );
             }));
         }
     }
@@ -492,6 +534,16 @@ fn run_io<S: Read + Write>(
     let mut last_hash_report = Instant::now();
     let mut last_hashes = 0u64;
     while !control.stopped() {
+        if let Some(e) = worker_fatal
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+        {
+            telemetry.set_error(&e);
+            stop.store(true, Ordering::SeqCst);
+            join_workers(workers);
+            return Err(e);
+        }
         match read_line_opt(&mut writer, &mut reader_buf) {
             Ok(Some(line)) => {
                 handle_line(&line, &state, &telemetry)?;
@@ -585,6 +637,14 @@ fn run_io<S: Read + Write>(
 
     stop.store(true, Ordering::SeqCst);
     join_workers(workers);
+    if let Some(e) = worker_fatal
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+    {
+        telemetry.set_error(&e);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -596,7 +656,7 @@ fn join_workers(workers: Vec<std::thread::JoinHandle<()>>) {
 
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    mut backend: CpuBackend,
+    mut backend: Box<dyn MineBackend>,
     index: usize,
     threads: usize,
     batch: u64,
@@ -604,6 +664,8 @@ fn worker_loop(
     hashes: Arc<AtomicU64>,
     found: Arc<Mutex<Vec<(JobNotify, crate::backend::Candidate)>>>,
     stop: Arc<AtomicBool>,
+    fatal_on_error: bool,
+    fatal: Arc<Mutex<Option<String>>>,
 ) {
     let mut cursor = 0u64;
     let mut last_job = String::new();
@@ -651,7 +713,15 @@ fn worker_loop(
                     }
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                if fatal_on_error {
+                    let mut slot = fatal.lock().unwrap_or_else(|err| err.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }

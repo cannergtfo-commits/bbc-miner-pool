@@ -23,7 +23,7 @@ struct Cli {
     /// CPU threads.
     #[arg(long, default_value_t = 1)]
     threads: usize,
-    /// GPU device index (used when a GPU backend is linked).
+    /// GPU device index (`bbc-pool-miner-ui` lists OpenCL devices in this order).
     #[arg(long, default_value_t = 0)]
     device: usize,
     /// Enable TLS to the pool.
@@ -38,6 +38,9 @@ struct Cli {
 }
 
 fn main() {
+    if !bbc_pool_miner::harden_dll_search() {
+        eprintln!("warning: {}", bbc_pool_miner::DLL_HARDEN_FAILED);
+    }
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(2);

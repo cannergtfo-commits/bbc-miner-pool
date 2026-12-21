@@ -14,8 +14,14 @@ path = "src/lib.rs"
 name = "bbc-pool-miner-ui"
 path = "src/main.rs"
 
+[features]
+default = ["opencl"]
+opencl = ["bbc-pool-miner/opencl"]
+cuda = ["bbc-pool-miner/cuda"]
+
 [dependencies]
-bbc-pool-miner = { workspace = true }
+bbc-pool-miner = { workspace = true, default-features = false }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 bbc-pool-protocol = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }

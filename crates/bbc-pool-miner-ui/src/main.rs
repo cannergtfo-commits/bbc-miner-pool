@@ -18,6 +18,9 @@ Starts a private web page on 127.0.0.1 (this PC only) and opens it in your brows
 ";
 
 fn main() {
+    if !bbc_pool_miner::harden_dll_search() {
+        eprintln!("warning: {}", bbc_pool_miner::DLL_HARDEN_FAILED);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut port: u16 = 0;
     let mut data: Option<PathBuf> = None;
