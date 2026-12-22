@@ -11,6 +11,8 @@
   let hist = [];
   let hwTab = 'cpu';
   let lastLogSeq = -1;
+  let lastHwSig = '';
+  let lastGpuSig = '';
   let addrTimer = 0;
   let liveAddrOk = false;
   let liveAddrMsg = '';
@@ -113,7 +115,7 @@
     if (document.activeElement !== $('pool')) $('pool').value = s.pool || DEFAULT_POOL;
     if (document.activeElement !== $('address')) $('address').value = s.address || '';
     if (document.activeElement !== $('worker')) $('worker').value = s.worker || 'rig1';
-    $('tls').checked = !!s.tls;
+    if (document.activeElement !== $('tls')) $('tls').checked = !!s.tls;
     $('tls').disabled = running;
     $('pool').disabled = running;
     $('address').disabled = running;
@@ -146,26 +148,40 @@
     const tabs = ['cpu', 'cuda', 'opencl'];
     if (!tabs.includes(hwTab)) hwTab = (g.opencl && g.opencl.length) ? 'opencl' : 'cpu';
     const hw = $('hwseg');
-    hw.replaceChildren();
     const labels = { cpu: 'CPU', cuda: 'GPU · NVIDIA (CUDA)', opencl: 'GPU · OpenCL' };
-    tabs.forEach((t) => {
-      const locked = !linked[t];
-      const b = el('button', (hwTab === t ? 'sel ' : '') + (locked ? 'locked' : ''), (locked ? '🔒 ' : '') + labels[t]);
-      b.disabled = running || locked;
-      if (locked) b.title = (g[t + '_error'] || 'This build does not include the ' + t + ' backend.');
-      b.addEventListener('click', () => {
-        if (locked || running) return;
-        hwTab = t;
-        const patch = { backend: t };
-        if (t !== 'cpu') patch.device = s.device || 0;
-        act(() => api('/api/settings', patch), 'seterr');
+    const hwSig = hwTab + '|' + (linked.cuda ? '1' : '0') + (linked.opencl ? '1' : '0')
+      + '|' + (g.cuda_error || '') + '|' + (g.opencl_error || '');
+    if (hwSig !== lastHwSig) {
+      lastHwSig = hwSig;
+      hw.replaceChildren();
+      tabs.forEach((t) => {
+        const locked = !linked[t];
+        const b = el('button', (hwTab === t ? 'sel ' : '') + (locked ? 'locked' : ''), (locked ? '🔒 ' : '') + labels[t]);
+        b.disabled = running || locked;
+        if (locked) b.title = (g[t + '_error'] || 'This build does not include the ' + t + ' backend.');
+        b.addEventListener('click', () => {
+          if (b.disabled) return;
+          hwTab = t;
+          const patch = { backend: t };
+          const device = (S && S.settings) ? (S.settings.device || 0) : 0;
+          if (t !== 'cpu') patch.device = device;
+          act(() => api('/api/settings', patch), 'seterr');
+        });
+        hw.appendChild(b);
       });
-      hw.appendChild(b);
-    });
+    } else {
+      tabs.forEach((t, i) => {
+        const b = hw.children[i];
+        if (!b) return;
+        const locked = !linked[t];
+        b.disabled = running || locked;
+        b.className = (hwTab === t ? 'sel ' : '') + (locked ? 'locked' : '');
+      });
+    }
     $('cpuopts').classList.toggle('hidden', hwTab !== 'cpu');
     $('gpuopts').classList.toggle('hidden', hwTab === 'cpu');
     const th = $('threads');
-    th.max = st.cpu_cores;
+    if (Number(th.max) !== Number(st.cpu_cores)) th.max = st.cpu_cores;
     const cur_t = s.threads || 1;
     if (document.activeElement !== th) th.value = cur_t;
     $('threadsval').textContent = th.value + ' of ' + st.cpu_cores + ' threads';
@@ -174,24 +190,29 @@
       const sel = $('devsel');
       const list = g[hwTab] || [];
       const err = (typeof g[hwTab + '_error'] === 'string') ? g[hwTab + '_error'] : '';
-      sel.replaceChildren();
-      if (!list.length) {
-        const o = el('option', null, err || 'No graphics card found');
-        o.value = '0';
-        sel.appendChild(o);
-        sel.disabled = true;
-      } else {
-        list.forEach((name, i) => {
-          const o = el('option', null, i + ': ' + name);
-          o.value = String(i);
+      const gpuSig = hwTab + '|' + JSON.stringify(list) + '|' + err;
+      const want = String(s.device || 0);
+      const pick = () => ([...sel.options].some((o) => o.value === want) ? want : '0');
+      if (gpuSig !== lastGpuSig) {
+        lastGpuSig = gpuSig;
+        sel.replaceChildren();
+        if (!list.length) {
+          const o = el('option', null, err || 'No graphics card found');
+          o.value = '0';
           sel.appendChild(o);
-        });
-        if (document.activeElement !== sel) {
-          const want = String(s.device || 0);
-          sel.value = [...sel.options].some((o) => o.value === want) ? want : '0';
+        } else {
+          list.forEach((name, i) => {
+            const o = el('option', null, i + ': ' + name);
+            o.value = String(i);
+            sel.appendChild(o);
+          });
         }
-        sel.disabled = running;
+        sel.value = pick();
+      } else if (document.activeElement !== sel) {
+        const next = pick();
+        if (sel.value !== next) sel.value = next;
       }
+      sel.disabled = running || !list.length;
       $('gpuhint').textContent = list.length
         ? 'OpenCL ProgPoW 0.9.4. The first job builds the epoch DAG (about 3 GB of GPU memory). One card at a time.'
         : (err || 'Looking for graphics cards…');

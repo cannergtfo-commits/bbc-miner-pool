@@ -688,6 +688,24 @@ mod tests {
     }
 
     #[test]
+    fn gpu_selector_rebuilds_only_when_the_device_list_changes() {
+        assert!(APP_JS.contains("let lastGpuSig = '';"));
+        assert!(APP_JS.contains("hwTab + '|' + JSON.stringify(list) + '|' + err"));
+        assert!(APP_JS.contains("if (gpuSig !== lastGpuSig)"));
+        assert!(APP_JS.contains("sel.value = pick();"));
+        assert!(APP_JS.contains("sel.disabled = running || !list.length;"));
+        assert!(
+            !APP_JS.contains("sel.replaceChildren();\n      if (!list.length)"),
+            "devsel options must not be rebuilt on every poll"
+        );
+        assert!(APP_JS.contains("let lastHwSig = '';"));
+        assert!(APP_JS.contains("if (hwSig !== lastHwSig)"));
+        assert!(
+            APP_JS.contains("if (document.activeElement !== $('tls')) $('tls').checked = !!s.tls;")
+        );
+    }
+
+    #[test]
     fn session_tokens_come_from_getrandom() {
         let a = new_token().unwrap();
         let b = new_token().unwrap();
