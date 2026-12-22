@@ -142,7 +142,7 @@ jobs:
           cat > RELEASE_NOTES.md <<EOF
           # BBC Pool Miner ${RELEASE_TAG}
 
-          Mine on BBC mainnet at pool.blazarforce.net:3333. The pool fee is 0%.
+          Mine on BBC mainnet at pool.blazarforce.net:3333 (GPU) or pool.blazarforce.net:3334 (CPU / AI agents). The pool fee is 0%.
 
           ## Windows
 
@@ -156,7 +156,7 @@ jobs:
           2. Unpack it and run ./start-pool-miner.sh.
           3. Paste your bbc1q... payout address and click Start.
 
-          The BBC Pool Miner UI opens in your browser already set to pool.blazarforce.net:3333. A fresh install selects an OpenCL GPU on device 0 when one is present, and otherwise uses the CPU.
+          The BBC Pool Miner UI opens in your browser already set to pool.blazarforce.net:3333 when an OpenCL GPU is present, and to pool.blazarforce.net:3334 with the CPU backend otherwise.
 
           Live stats and payouts: https://pool.blazarforce.net/
 

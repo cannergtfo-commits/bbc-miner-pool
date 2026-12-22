@@ -55,9 +55,26 @@
     $('s-threshold-sub').textContent = 'BBC';
     $('s-maturity').textContent = String(st.maturity_blocks || MATURITY);
     $('s-shares').textContent = String(st.shares || 0);
-    if (st.stratum) {
-      $('endpoint').textContent = st.stratum;
-      $('quick').textContent = 'bbc-pool-miner --pool ' + st.stratum + ' --address bbc1…';
+    const ports = Array.isArray(st.ports) ? st.ports : [];
+    const gpu = ports.find((p) => p && p.role === 'gpu') || (st.stratum ? { endpoint: st.stratum, miner_example: null, port: 3333 } : null);
+    const cpu = ports.find((p) => p && (p.role === 'cpu' || p.role === 'agent')) || (st.stratum_cpu ? { endpoint: st.stratum_cpu, miner_example: null, port: 3334 } : null);
+    if (gpu && gpu.endpoint) {
+      $('endpoint').textContent = gpu.endpoint;
+      $('quick').textContent = gpu.miner_example || ('bbc-pool-miner --pool ' + gpu.endpoint + ' --address bbc1… --backend opencl --device 0');
+      const gpuLabel = $('gpu-port') && $('gpu-port').querySelector('.label');
+      if (gpuLabel) gpuLabel.textContent = 'GPU / High Hashrate (Port ' + (gpu.port || 3333) + ')';
+    }
+    const cpuBox = $('cpu-port');
+    if (cpuBox) {
+      if (cpu && cpu.endpoint) {
+        cpuBox.classList.remove('hidden');
+        $('cpu-endpoint').textContent = cpu.endpoint;
+        $('cpu-quick').textContent = cpu.miner_example || ('bbc-pool-miner --pool ' + cpu.endpoint + ' --address bbc1… --backend cpu');
+        const cpuLabel = cpuBox.querySelector('.label');
+        if (cpuLabel) cpuLabel.textContent = 'CPU / AI Agents (Port ' + (cpu.port || 3334) + ')';
+      } else {
+        cpuBox.classList.add('hidden');
+      }
     }
     if (st.status_badge) $('badge').textContent = st.status_badge;
     renderBlocks(st.blocks || [], st.height || 0, st.maturity_blocks || MATURITY);

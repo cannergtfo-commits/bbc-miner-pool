@@ -193,6 +193,70 @@ pub fn parse_work(v: &Value, payout: &str) -> Result<PoolWork, String> {
     })
 }
 
+/// Consistent mainnet template for pool tests that need a live job without a node.
+#[cfg(test)]
+pub fn test_work(payout: &str) -> PoolWork {
+    use bbc_crypto::hash::merkle_root_from_first;
+    use bbc_pool_protocol::{ALGO, MAINNET_CHAIN_ID, MAINNET_GENESIS_ID, decode_mainnet};
+    use bbc_types::U256;
+    use bbc_types::coinbase_id;
+    use bbc_types::header::{BlockHeader, HEADER_VERSION};
+    use serde_json::json;
+
+    let target = U256::MAX.wrapping_shr(8);
+    let mut header = BlockHeader {
+        version: HEADER_VERSION,
+        chain_id: MAINNET_CHAIN_ID,
+        height: 10,
+        prev_id: Hash32([1; 32]),
+        timestamp: 1_800_000_000,
+        tx_root: Hash32::ZERO,
+        state_root: Hash32([2; 32]),
+        receipts_root: Hash32([3; 32]),
+        target,
+        base_fee: 1,
+        gas_used: 0,
+        gas_limit: 30_000_000,
+        nonce: 0,
+        mix_hash: Hash32::ZERO,
+    };
+    let addr = decode_mainnet(payout).expect("payout");
+    let outputs = [(addr, 1_000u128)];
+    let leaf = coinbase_id(header.chain_id, header.height, &outputs);
+    header.tx_root = merkle_root_from_first(&leaf, &[], 1).expect("tx root");
+    let target_hex = hex::encode(target.to_be_bytes::<32>());
+    let v = json!({
+        "version": 2,
+        "network": "mainnet",
+        "chain_id": MAINNET_CHAIN_ID,
+        "genesis_hash": MAINNET_GENESIS_ID,
+        "algo": ALGO,
+        "epoch": 0,
+        "template": "11".repeat(32),
+        "pow_preimage": header.pow_preimage_hash().to_hex(),
+        "height": 10,
+        "target": target_hex,
+        "header": {
+            "version": HEADER_VERSION,
+            "chain_id": MAINNET_CHAIN_ID,
+            "height": 10,
+            "prev_id": header.prev_id.to_hex(),
+            "timestamp": header.timestamp,
+            "tx_root": header.tx_root.to_hex(),
+            "state_root": header.state_root.to_hex(),
+            "receipts_root": header.receipts_root.to_hex(),
+            "target": target_hex,
+            "base_fee": "1",
+            "gas_used": 0,
+            "gas_limit": 30_000_000
+        },
+        "coinbase": { "outputs": [{ "address": payout, "amount": "1000" }] },
+        "coinbase_branch": [],
+        "tx_count": 1
+    });
+    parse_work(&v, payout).expect("test work")
+}
+
 /// Fetch work for the pool payout address.
 pub fn fetch_work(rpc: &RpcClient, payout: &str) -> Result<PoolWork, String> {
     let v = rpc.get_work(payout).map_err(|e| e.to_string())?;

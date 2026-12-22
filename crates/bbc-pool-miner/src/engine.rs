@@ -24,8 +24,10 @@ const CONNECT_ATTEMPT: Duration = Duration::from_millis(500);
 /// Read timeout while waiting for the next Stratum line. Stop also shuts the socket down so
 /// a blocked read returns immediately; the timeout is the backup if shutdown races.
 const READ_SLICE: Duration = Duration::from_millis(200);
-/// Default public pool endpoint.
+/// Default public GPU / high-hashrate pool endpoint.
 pub const DEFAULT_POOL: &str = "pool.blazarforce.net:3333";
+/// Default public CPU / AI-agent pool endpoint.
+pub const DEFAULT_CPU_POOL: &str = "pool.blazarforce.net:3334";
 /// Default inner-loop nonce batch (CPU).
 pub const DEFAULT_BATCH: u64 = 32;
 /// Nonces per OpenCL/CUDA search.
@@ -1470,6 +1472,7 @@ mod tests {
     fn validates_pool_worker_and_address() {
         assert!(validate_pool_addr(DEFAULT_POOL).is_ok());
         assert!(validate_pool_addr("127.0.0.1:3333").is_ok());
+        assert!(validate_pool_addr(DEFAULT_CPU_POOL).is_ok());
         assert!(validate_pool_addr("no-port").is_err());
         assert!(sanitize_worker("rig-1").is_ok());
         assert!(sanitize_worker("bad name").is_err());

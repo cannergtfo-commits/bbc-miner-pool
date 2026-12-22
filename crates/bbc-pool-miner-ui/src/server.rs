@@ -683,6 +683,7 @@ mod tests {
         assert!(!APP_JS.contains("innerHTML") && !APP_JS.contains("eval("));
         assert!(!APP_CSS.contains("url(http"));
         assert!(INDEX_HTML.contains("pool.blazarforce.net:3333"));
+        assert!(INDEX_HTML.contains("pool.blazarforce.net:3334"));
         assert!(INDEX_HTML.contains("Beta · AI security-reviewed, not yet independently audited."));
     }
 
@@ -779,15 +780,16 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["settings"]["pool"], "pool.blazarforce.net:3333");
         assert_eq!(v["settings"]["device"], 0);
         assert_eq!(v["gpus"]["opencl_linked"], true);
         assert_eq!(v["gpus"]["cuda_linked"], false);
         let opencl = v["gpus"]["opencl"].as_array().unwrap();
         if opencl.is_empty() {
             assert_eq!(v["settings"]["backend"], "cpu");
+            assert_eq!(v["settings"]["pool"], "pool.blazarforce.net:3334");
         } else {
             assert_eq!(v["settings"]["backend"], "opencl");
+            assert_eq!(v["settings"]["pool"], "pool.blazarforce.net:3333");
         }
         assert!(sanitize_worker(v["settings"]["worker"].as_str().unwrap()).is_ok());
     }

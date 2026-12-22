@@ -15,9 +15,15 @@ pub struct Config {
     pub events_url: String,
     /// Pool coinbase / payout address (`bbc1…`).
     pub payout_address: String,
-    /// Stratum bind.
+    /// GPU / high-hashrate Stratum bind.
     #[serde(default = "default_stratum")]
     pub stratum_bind: String,
+    /// Optional CPU / AI-agent Stratum bind. Empty disables the second port.
+    #[serde(default = "default_cpu_stratum")]
+    pub cpu_stratum_bind: String,
+    /// Hostname advertised on the dashboard, `/stats`, `/api/ports`, and `/llms.txt`.
+    #[serde(default = "default_public_host")]
+    pub public_host: String,
     /// Stats HTTP bind.
     #[serde(default = "default_stats")]
     pub stats_bind: String,
@@ -34,9 +40,12 @@ pub struct Config {
     /// Dry-run payouts (do not broadcast).
     #[serde(default = "default_true")]
     pub dry_run_payouts: bool,
-    /// Starting share difficulty for a worker the pool has not seen.
+    /// Starting share difficulty for a worker the pool has not seen (GPU port).
     #[serde(default = "default_diff")]
     pub start_difficulty: u64,
+    /// Starting share difficulty for a new worker on the CPU / AI-agent port.
+    #[serde(default = "default_cpu_diff")]
+    pub cpu_start_difficulty: u64,
     /// Lowest vardiff difficulty.
     #[serde(default = "default_min_diff")]
     pub min_difficulty: u64,
@@ -88,6 +97,12 @@ fn default_events() -> String {
 fn default_stratum() -> String {
     "0.0.0.0:3333".into()
 }
+fn default_cpu_stratum() -> String {
+    "0.0.0.0:3334".into()
+}
+fn default_public_host() -> String {
+    "pool.blazarforce.net".into()
+}
 fn default_stats() -> String {
     "127.0.0.1:8080".into()
 }
@@ -102,6 +117,9 @@ fn default_true() -> bool {
 }
 fn default_diff() -> u64 {
     crate::vardiff::DEFAULT_START_DIFFICULTY
+}
+fn default_cpu_diff() -> u64 {
+    crate::vardiff::DEFAULT_CPU_START_DIFFICULTY
 }
 fn default_min_diff() -> u64 {
     crate::vardiff::DEFAULT_MIN_DIFFICULTY
@@ -199,7 +217,28 @@ impl Config {
             self.min_difficulty,
             self.max_difficulty,
         );
+        if self.cpu_start_difficulty == 0 {
+            self.cpu_start_difficulty = 1;
+        }
+        self.cpu_start_difficulty = crate::vardiff::clamp_difficulty(
+            self.cpu_start_difficulty,
+            self.min_difficulty,
+            self.max_difficulty,
+        );
+        self.cpu_stratum_bind = self.cpu_stratum_bind.trim().to_string();
+        self.public_host = self.public_host.trim().to_string();
+        if self.public_host.is_empty() {
+            self.public_host = default_public_host();
+        }
+        if !self.cpu_stratum_bind.is_empty() && self.cpu_stratum_bind == self.stratum_bind {
+            return Err("cpu_stratum_bind must differ from stratum_bind".into());
+        }
         Ok(())
+    }
+
+    /// Whether the CPU / AI-agent Stratum port is enabled.
+    pub fn cpu_port_enabled(&self) -> bool {
+        !self.cpu_stratum_bind.is_empty()
     }
 }
 
@@ -221,6 +260,40 @@ mod tests {
         );
         assert_eq!(cfg.min_difficulty, 1);
         assert_eq!(cfg.max_difficulty, 1u64 << 48);
+        assert_eq!(
+            cfg.cpu_start_difficulty,
+            crate::vardiff::DEFAULT_CPU_START_DIFFICULTY
+        );
+        assert_eq!(cfg.cpu_stratum_bind, "0.0.0.0:3334");
+        assert_eq!(cfg.public_host, "pool.blazarforce.net");
+        assert!(cfg.cpu_port_enabled());
+    }
+
+    #[test]
+    fn empty_cpu_stratum_bind_disables_the_second_port() {
+        let cfg: Config = toml::from_str(
+            r#"
+            payout_address = "bbc1qexample"
+            cpu_stratum_bind = ""
+            "#,
+        )
+        .unwrap();
+        assert!(!cfg.cpu_port_enabled());
+        assert_eq!(cfg.stratum_bind, "0.0.0.0:3333");
+    }
+
+    #[test]
+    fn cpu_and_gpu_binds_must_differ() {
+        let payout = bbc_pool_protocol::encode_mainnet(&bbc_crypto::Address([0x42; 32]));
+        let mut cfg: Config = toml::from_str(&format!(
+            r#"
+            payout_address = "{payout}"
+            stratum_bind = "0.0.0.0:3333"
+            cpu_stratum_bind = "0.0.0.0:3333"
+            "#
+        ))
+        .unwrap();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

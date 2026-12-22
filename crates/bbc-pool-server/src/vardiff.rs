@@ -9,6 +9,23 @@ pub const MAX_DIFFICULTY_LIMIT: u64 = 1 << 62;
 pub const DEFAULT_MIN_DIFFICULTY: u64 = 1;
 /// Default starting difficulty for a worker the pool has not seen.
 pub const DEFAULT_START_DIFFICULTY: u64 = 65_536;
+/// Default starting difficulty on the CPU / AI-agent Stratum port.
+///
+/// At ~100 H/s this lands a share in about 10 seconds, well inside the 300 s idle timeout.
+pub const DEFAULT_CPU_START_DIFFICULTY: u64 = 1_024;
+/// CPU-port resume ceiling as a multiple of [`DEFAULT_CPU_START_DIFFICULTY`].
+///
+/// A stored GPU-scale difficulty is ignored on the CPU port so a returning low-hashrate
+/// worker still finds a first share before the idle timeout. 8 × 1,024 = 8,192, which is
+/// about 164 s at 50 H/s.
+pub const CPU_RESUME_CAP_MULTIPLIER: u64 = 8;
+
+/// Highest stored difficulty a CPU / agent session will resume.
+pub fn cpu_resume_cap(cpu_start_difficulty: u64) -> u64 {
+    cpu_start_difficulty
+        .max(1)
+        .saturating_mul(CPU_RESUME_CAP_MULTIPLIER)
+}
 
 /// Clamp `difficulty` into `[min_difficulty, max_difficulty]`, with both ends at least 1.
 pub fn clamp_difficulty(difficulty: u64, min_difficulty: u64, max_difficulty: u64) -> u64 {
@@ -27,9 +44,36 @@ pub fn resume_difficulty(
     min_difficulty: u64,
     max_difficulty: u64,
 ) -> u64 {
+    resume_difficulty_capped(
+        stored,
+        start_difficulty,
+        min_difficulty,
+        max_difficulty,
+        None,
+    )
+}
+
+/// [`resume_difficulty`], optionally refusing a stored difficulty above `resume_cap`.
+///
+/// The CPU / agent port uses this so a worker whose last session was a GPU is not
+/// resumed at a difficulty that cannot produce a share before the idle timeout.
+pub fn resume_difficulty_capped(
+    stored: Option<u64>,
+    start_difficulty: u64,
+    min_difficulty: u64,
+    max_difficulty: u64,
+    resume_cap: Option<u64>,
+) -> u64 {
+    let start = clamp_difficulty(start_difficulty, min_difficulty, max_difficulty);
     match stored {
-        Some(d) if d > 0 => clamp_difficulty(d, min_difficulty, max_difficulty),
-        _ => clamp_difficulty(start_difficulty, min_difficulty, max_difficulty),
+        Some(d) if d > 0 => {
+            let resumed = clamp_difficulty(d, min_difficulty, max_difficulty);
+            match resume_cap {
+                Some(cap) if resumed > cap.max(1) => start,
+                _ => resumed,
+            }
+        }
+        _ => start,
     }
 }
 
@@ -117,5 +161,35 @@ mod tests {
         );
         assert_eq!(resume_difficulty(Some(1 << 50), 1, 1, 1 << 48), 1 << 48);
         assert_eq!(resume_difficulty(Some(0), 65_536, 1, 1 << 48), 65_536);
+    }
+
+    #[test]
+    fn cpu_port_does_not_resume_gpu_scale_difficulty() {
+        let cap = cpu_resume_cap(DEFAULT_CPU_START_DIFFICULTY);
+        assert_eq!(cap, 8_192);
+        assert_eq!(
+            resume_difficulty_capped(
+                Some(40_000_000),
+                DEFAULT_CPU_START_DIFFICULTY,
+                1,
+                1 << 48,
+                Some(cap)
+            ),
+            DEFAULT_CPU_START_DIFFICULTY
+        );
+        assert_eq!(
+            resume_difficulty_capped(
+                Some(2_048),
+                DEFAULT_CPU_START_DIFFICULTY,
+                1,
+                1 << 48,
+                Some(cap)
+            ),
+            2_048
+        );
+        assert_eq!(
+            resume_difficulty_capped(None, DEFAULT_CPU_START_DIFFICULTY, 1, 1 << 48, Some(cap)),
+            DEFAULT_CPU_START_DIFFICULTY
+        );
     }
 }

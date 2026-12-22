@@ -32,6 +32,8 @@ fn test_config(db: PathBuf, payout: &str) -> Config {
         events_url: "http://127.0.0.1:8645/v1/events".into(),
         payout_address: payout.into(),
         stratum_bind: "127.0.0.1:3333".into(),
+        cpu_stratum_bind: "127.0.0.1:3334".into(),
+        public_host: "pool.blazarforce.net".into(),
         stats_bind: "127.0.0.1:8080".into(),
         db_path: db,
         tls_cert: None,
@@ -39,6 +41,7 @@ fn test_config(db: PathBuf, payout: &str) -> Config {
         payout_threshold: "1000000000000000".into(),
         dry_run_payouts: true,
         start_difficulty: 1,
+        cpu_start_difficulty: 1_024,
         min_difficulty: 1,
         max_difficulty: 1u64 << 48,
         vardiff_shares_per_min: 12,
@@ -107,6 +110,10 @@ async fn dashboard_stats_and_miner_lookup() {
     assert!(html.contains("BBC Pool"));
     assert!(html.contains("Beta · AI security-reviewed, not yet independently audited."));
     assert!(html.contains("pool.blazarforce.net:3333"));
+    assert!(html.contains("pool.blazarforce.net:3334"));
+    assert!(html.contains("CPU / AI Agents (Port 3334)"));
+    assert!(html.contains("GPU / High Hashrate (Port 3333)"));
+    assert!(html.contains("--backend cpu"));
     assert!(!html.contains("<script>"));
 
     let res = app
@@ -124,6 +131,21 @@ async fn dashboard_stats_and_miner_lookup() {
     let v: serde_json::Value = serde_json::from_str(&stats).unwrap();
     assert_eq!(v["pool_fee_percent"], 0);
     assert_eq!(v["stratum"], "pool.blazarforce.net:3333");
+    assert_eq!(v["stratum_cpu"], "pool.blazarforce.net:3334");
+    let ports = v["ports"].as_array().unwrap();
+    assert_eq!(ports.len(), 2);
+    assert_eq!(ports[0]["role"], "gpu");
+    assert_eq!(ports[0]["port"], 3333);
+    assert_eq!(ports[1]["role"], "cpu");
+    assert_eq!(ports[1]["port"], 3334);
+    assert_eq!(ports[1]["start_difficulty"], 1_024);
+    assert_eq!(ports[1]["min_difficulty"], 1);
+    assert!(
+        ports[1]["miner_example"]
+            .as_str()
+            .unwrap()
+            .contains("--backend cpu")
+    );
     assert!(v["blocks"].as_array().unwrap().len() <= 20);
     assert!(v["miners"].as_array().unwrap().len() <= 50);
     assert!(stats.len() < http::MAX_JSON_BYTES);
@@ -161,6 +183,7 @@ async fn dashboard_stats_and_miner_lookup() {
 
     let long = "a".repeat(MAX_ADDRESS_LEN + 1);
     let res = app
+        .clone()
         .oneshot(
             axum::http::Request::builder()
                 .uri(format!("/api/miner/{long}"))
@@ -171,6 +194,79 @@ async fn dashboard_stats_and_miner_lookup() {
         .unwrap();
     assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
 
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/stats")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, api_stats) = body_text(res).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let api_v: serde_json::Value = serde_json::from_str(&api_stats).unwrap();
+    assert_eq!(api_v["stratum_cpu"], "pool.blazarforce.net:3334");
+
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/ports")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, ports_body) = body_text(res).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let ports_v: serde_json::Value = serde_json::from_str(&ports_body).unwrap();
+    assert_eq!(ports_v["host"], "pool.blazarforce.net");
+    assert_eq!(ports_v["ports"][1]["role"], "cpu");
+    assert_eq!(ports_v["ports"][1]["aliases"][1], "agent");
+
+    let res = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/llms.txt")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, llms) = body_text(res).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(llms.contains("CPU / AI agents: pool.blazarforce.net:3334"));
+    assert!(llms.contains("--pool pool.blazarforce.net:3334"));
+    assert!(llms.contains("--backend cpu"));
+    assert!(llms.contains("GET /api/ports"));
+
+    let _ = std::fs::remove_file(&db);
+}
+
+#[tokio::test]
+async fn gpu_only_stats_omit_cpu_port() {
+    let payout = encode_mainnet(&Address([0x42; 32]));
+    let db = tmp("gpu-only");
+    let mut cfg = test_config(db.clone(), &payout);
+    cfg.cpu_stratum_bind.clear();
+    let pool = Arc::new(Pool::new(cfg).unwrap());
+    let app = http::router(pool);
+    let res = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/ports")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = body_text(res).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["ports"].as_array().unwrap().len(), 1);
+    assert_eq!(v["ports"][0]["role"], "gpu");
     let _ = std::fs::remove_file(&db);
 }
 

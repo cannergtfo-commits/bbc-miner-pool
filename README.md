@@ -18,6 +18,32 @@ bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1q... --backend ope
 
 Use `--backend cpu` when the machine has no OpenCL GPU.
 
+## CPU / AI Agent quickstart
+
+Low-hashrate CPU miners and AI agents should **not** use port 3333. That GPU port starts at difficulty 65,536, so a ~100 H/s worker can sit idle past the 300 s timeout before the first share.
+
+Connect to the dedicated CPU / agent port instead:
+
+| | GPU / high hashrate | CPU / AI agents |
+|---|---|---|
+| Stratum | `pool.blazarforce.net:3333` | `pool.blazarforce.net:3334` |
+| Start difficulty | 65,536 | 1,024 |
+| Typical client | OpenCL GPU | `--backend cpu` |
+
+```sh
+bbc-pool-miner --pool pool.blazarforce.net:3334 --address bbc1q... --backend cpu
+```
+
+Agents can discover the same endpoints without scraping HTML:
+
+```sh
+curl -s https://pool.blazarforce.net/api/ports
+curl -s https://pool.blazarforce.net/llms.txt
+curl -s https://pool.blazarforce.net/api/stats
+```
+
+`GET /api/ports` lists each Stratum port with `role` (`gpu` or `cpu`), `aliases` (the CPU port also lists `agent`), port number, `start_difficulty`, `min_difficulty`, and a ready-to-run `miner_example`. Both ports share the same jobs, shares, worker stats, and payout ledger.
+
 Greenfield Rust workspace for a Blazar Bot Chain (BBC) mining pool aimed at **beta mainnet**. It does not include a regtest harness and it never ships keys.
 
 Verified network facts this code targets:
@@ -124,9 +150,11 @@ The server:
 - polls `bbc_chainInfo` for `best_height` and `best_id` (SSE `GET /v1/events` remains available) so same-height reorgs refresh work
 - calls `bbc_getWork` only when the tip height or tip hash moves, so the node's 64-template cache is not thrashed
 - speaks Stratum-v1 as newline-delimited JSON-RPC over TCP, or TLS when `tls_cert` and `tls_key` are set (`mining.subscribe`, `mining.authorize`, `mining.notify`, `mining.set_difficulty`, `mining.submit`)
-- caps Stratum connections globally and per IP, enforces auth/idle timeouts, and bounds line size
+- listens on `stratum_bind` (default `0.0.0.0:3333`) for GPU / high-hashrate miners and, unless `cpu_stratum_bind` is empty, on a second port (default `0.0.0.0:3334`) for CPU miners and AI agents
+- caps Stratum connections globally and per IP across both ports, enforces auth/idle timeouts, and bounds line size
 - validates `bbc1…` payout addresses on authorize, rejecting the zero address and the payout contract
-- resumes a returning worker at its last saved vardiff difficulty and starts new workers at `start_difficulty` (default 65,536), with vardiff ranging up to `max_difficulty` (default `1 << 48`)
+- resumes a returning GPU worker at its last saved vardiff difficulty and starts new GPU workers at `start_difficulty` (default 65,536); new CPU / agent workers start at `cpu_start_difficulty` (default 1,024). Vardiff ranges up to `max_difficulty` (default `1 << 48`). A stored GPU-scale difficulty is not resumed on the CPU port, so a ~50–500 H/s worker still finds a first share well inside `idle_timeout_secs`
+- both ports share one pool: the same block templates, nonce prefixes, share accounting, worker stats, and payout ledger
 - checks shares with `bbc-pow` (ProgPoW light cache only; the pool never builds the ~3 GiB DAG)
 - validates mix/PoW before recording `(template, nonce)` and submits full-target solutions with `bbc_submitWork`
 - stores workers, shares, rounds/blocks, and PPLNS credits in SQLite
@@ -138,7 +166,7 @@ Payouts default to dry-run (`dry_run_payouts = true`). Dry-run does not incremen
 ## Miner
 
 ```sh
-cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend cpu
+cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3334 --address bbc1… --backend cpu
 cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend opencl --device 0
 ```
 
@@ -151,11 +179,25 @@ cargo build --release -p bbc-pool-miner-ui
 cargo run -p bbc-pool-miner-ui -- --no-browser
 ```
 
-On Windows the same command is `cargo build --release -p bbc-pool-miner-ui`. Settings live in `%APPDATA%\bbc-pool-miner` (or `%USERPROFILE%\AppData\Roaming\bbc-pool-miner`). The UI lists detected OpenCL GPUs by device index and starts the miner with `--backend opencl --device <idx>`. It defaults to `pool.blazarforce.net:3333`, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console. On a first launch with no `settings.json`, an OpenCL GPU selects the `opencl` backend on device 0; otherwise the backend is CPU. The worker name defaults to the machine hostname, or `rig1`. The first GPU job builds the epoch DAG (about 3 GB of GPU memory).
+On Windows the same command is `cargo build --release -p bbc-pool-miner-ui`. Settings live in `%APPDATA%\bbc-pool-miner` (or `%USERPROFILE%\AppData\Roaming\bbc-pool-miner`). The UI lists detected OpenCL GPUs by device index and starts the miner with `--backend opencl --device <idx>`. It defaults to `pool.blazarforce.net:3333` for GPU mining and `pool.blazarforce.net:3334` for CPU / agent mining, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console. On a first launch with no `settings.json`, an OpenCL GPU selects the `opencl` backend on device 0 and port 3333; otherwise the backend is CPU on port 3334. The worker name defaults to the machine hostname, or `rig1`. The first GPU job builds the epoch DAG (about 3 GB of GPU memory).
 
 ## Dashboard
 
-`bbc-pool-server` serves a single-page dashboard at `/` with pool hashrate, active workers, height, 0% pool fee, payout threshold, recent blocks, and a miner lookup box. JSON remains bounded: `/stats` caps the miners array, and `/api/miner/<address>` returns one miner with at most 20 recent payouts.
+`bbc-pool-server` serves a single-page dashboard at `/` with pool hashrate, active workers, height, 0% pool fee, payout threshold, recent blocks, and a miner lookup box. The hero lists **GPU / High Hashrate (Port 3333)** and **CPU / AI Agents (Port 3334)** with copy-paste `bbc-pool-miner` commands. JSON remains bounded: `/stats` and `/api/stats` cap the miners array, `/api/ports` is the machine-readable port list, `/llms.txt` is a plain-text discovery document for agents, and `/api/miner/<address>` returns one miner with at most 20 recent payouts.
+
+### Deploy both Stratum ports
+
+```sh
+cp pool.toml.example pool.toml
+# set payout_address, keep:
+#   stratum_bind = "0.0.0.0:3333"
+#   cpu_stratum_bind = "0.0.0.0:3334"
+#   start_difficulty = 65536
+#   cpu_start_difficulty = 1024
+cargo run -p bbc-pool-server -- --config pool.toml
+```
+
+Open firewall / security-group TCP 3333 and 3334 (and the stats port if the dashboard is public). To keep a GPU-only deployment, set `cpu_stratum_bind = ""`. Existing `pool.toml` files that omit the new keys pick up the 3334 defaults on upgrade. If TLS is enabled, both ports use the same certificate.
 
 ## Tests
 

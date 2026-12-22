@@ -2,7 +2,7 @@
 
 use bbc_pool_server::config::Config;
 use bbc_pool_server::http;
-use bbc_pool_server::{Pool, listen_stratum, load_tls, poll_tip, run_payouts};
+use bbc_pool_server::{Pool, StratumPort, listen_stratum_on, load_tls, poll_tip, run_payouts};
 use clap::Parser;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,6 +44,9 @@ async fn run() -> Result<(), String> {
     let cfg = Config::load(&cli.config)?;
     let stats_bind = cfg.stats_bind.clone();
     let stratum_bind = cfg.stratum_bind.clone();
+    let cpu_stratum_bind = cfg.cpu_stratum_bind.clone();
+    let gpu_port = StratumPort::gpu(&cfg);
+    let cpu_port = StratumPort::cpu(&cfg);
     let poll_ms = cfg.poll_ms;
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
         (Some(c), Some(k)) => Some(load_tls(c, k)?),
@@ -59,11 +62,30 @@ async fn run() -> Result<(), String> {
     }
 
     let p_stratum = pool.clone();
+    let tls_gpu = tls.clone();
+    eprintln!(
+        "stratum gpu: {stratum_bind} start_difficulty={}",
+        gpu_port.start_difficulty
+    );
     std::thread::spawn(move || {
-        if let Err(e) = listen_stratum(p_stratum, &stratum_bind, tls) {
-            eprintln!("stratum: {e}");
+        if let Err(e) = listen_stratum_on(p_stratum, &stratum_bind, tls_gpu, gpu_port) {
+            eprintln!("stratum gpu: {e}");
         }
     });
+
+    if !cpu_stratum_bind.is_empty() {
+        let p_cpu = pool.clone();
+        let tls_cpu = tls;
+        eprintln!(
+            "stratum cpu/agent: {cpu_stratum_bind} start_difficulty={}",
+            cpu_port.start_difficulty
+        );
+        std::thread::spawn(move || {
+            if let Err(e) = listen_stratum_on(p_cpu, &cpu_stratum_bind, tls_cpu, cpu_port) {
+                eprintln!("stratum cpu/agent: {e}");
+            }
+        });
+    }
 
     let p_work = pool.clone();
     std::thread::spawn(move || {

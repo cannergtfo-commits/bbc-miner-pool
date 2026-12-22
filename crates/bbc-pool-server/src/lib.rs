@@ -74,6 +74,40 @@ struct ShareSubmit<'a> {
     range: nonce::NonceRange,
 }
 
+/// Public hostname used when config does not override [`Config::public_host`].
+pub const DEFAULT_PUBLIC_HOST: &str = "pool.blazarforce.net";
+/// Default GPU / high-hashrate Stratum port.
+pub const DEFAULT_GPU_PORT: u16 = 3333;
+/// Default CPU / AI-agent Stratum port.
+pub const DEFAULT_CPU_PORT: u16 = 3334;
+
+/// Per-listener Stratum settings. GPU and CPU ports share one [`Pool`].
+#[derive(Clone, Copy, Debug)]
+pub struct StratumPort {
+    /// Starting difficulty for a worker this pool has not seen.
+    pub start_difficulty: u64,
+    /// When set, a stored difficulty above this cap is ignored on authorize.
+    pub resume_cap: Option<u64>,
+}
+
+impl StratumPort {
+    /// GPU / high-hashrate port: resume stored vardiff as today.
+    pub fn gpu(cfg: &Config) -> Self {
+        Self {
+            start_difficulty: cfg.start_difficulty,
+            resume_cap: None,
+        }
+    }
+
+    /// CPU / AI-agent port: lower start difficulty, and do not resume GPU-scale vardiff.
+    pub fn cpu(cfg: &Config) -> Self {
+        Self {
+            start_difficulty: cfg.cpu_start_difficulty,
+            resume_cap: Some(vardiff::cpu_resume_cap(cfg.cpu_start_difficulty)),
+        }
+    }
+}
+
 /// Shared pool state.
 pub struct Pool {
     /// Config.
@@ -85,6 +119,7 @@ pub struct Pool {
     job_seq: Mutex<u64>,
     prefixes: Mutex<u32>,
     seen: Mutex<HashSet<(String, u64)>>,
+    limiter: Arc<ConnLimiter>,
 }
 
 impl Pool {
@@ -95,6 +130,10 @@ impl Pool {
         let store = Store::open(&cfg.db_path)?;
         let algo = ProgPow094::for_params(&bbc_types::params::ChainParams::mainnet())
             .map_err(|e| e.to_string())?;
+        let limiter = Arc::new(ConnLimiter::new(
+            cfg.max_connections,
+            cfg.max_connections_per_ip,
+        ));
         Ok(Self {
             cfg,
             rpc,
@@ -104,6 +143,7 @@ impl Pool {
             job_seq: Mutex::new(1),
             prefixes: Mutex::new(0),
             seen: Mutex::new(HashSet::new()),
+            limiter,
         })
     }
 
@@ -257,10 +297,101 @@ impl Pool {
             "miners": s.miners,
             "pool_fee_percent": 0,
             "payout_threshold": self.cfg.payout_threshold,
-            "stratum": "pool.blazarforce.net:3333",
+            "stratum": self.gpu_endpoint(),
+            "stratum_cpu": self.cpu_endpoint(),
+            "ports": self.ports_json().get("ports").cloned().unwrap_or(json!([])),
             "maturity_blocks": MATURITY_BLOCKS,
             "status_badge": crate::http::STATUS_BADGE,
         }))
+    }
+
+    /// Advertised GPU / high-hashrate Stratum endpoint.
+    pub fn gpu_endpoint(&self) -> String {
+        advertised_endpoint(
+            &self.cfg.public_host,
+            &self.cfg.stratum_bind,
+            DEFAULT_GPU_PORT,
+        )
+    }
+
+    /// Advertised CPU / AI-agent Stratum endpoint, if that port is enabled.
+    pub fn cpu_endpoint(&self) -> Option<String> {
+        if self.cfg.cpu_port_enabled() {
+            Some(advertised_endpoint(
+                &self.cfg.public_host,
+                &self.cfg.cpu_stratum_bind,
+                DEFAULT_CPU_PORT,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Machine-readable Stratum ports for the dashboard, `/stats`, and `/api/ports`.
+    pub fn ports_json(&self) -> Value {
+        let mut ports = vec![port_entry(
+            &self.cfg,
+            "gpu",
+            "GPU / High Hashrate",
+            &["gpu", "high-hashrate"],
+            &self.gpu_endpoint(),
+            self.cfg.start_difficulty,
+            "opencl",
+        )];
+        if let Some(endpoint) = self.cpu_endpoint() {
+            ports.push(port_entry(
+                &self.cfg,
+                "cpu",
+                "CPU / AI Agents",
+                &["cpu", "agent"],
+                &endpoint,
+                self.cfg.cpu_start_difficulty,
+                "cpu",
+            ));
+        }
+        json!({
+            "host": self.cfg.public_host,
+            "ports": ports,
+        })
+    }
+
+    /// Plain-text discovery document for agents (`GET /llms.txt`).
+    pub fn llms_txt(&self) -> String {
+        let gpu = self.gpu_endpoint();
+        let mut out = String::from(
+            "# BBC Pool\n\
+             > Blazar Bot Chain mining pool. 0% fee. Stratum v1 over TCP.\n\
+             \n\
+             ## Connect\n",
+        );
+        out.push_str(&format!(
+            "- GPU / high hashrate: {gpu} (start difficulty {})\n",
+            self.cfg.start_difficulty
+        ));
+        if let Some(cpu) = self.cpu_endpoint() {
+            out.push_str(&format!(
+                "- CPU / AI agents: {cpu} (start difficulty {})\n",
+                self.cfg.cpu_start_difficulty
+            ));
+            out.push_str("\n## CPU / AI agent mining\n");
+            out.push_str(&format!(
+                "bbc-pool-miner --pool {cpu} --address bbc1YOURADDRESS --backend cpu\n"
+            ));
+        }
+        out.push_str("\n## GPU mining\n");
+        out.push_str(&format!(
+            "bbc-pool-miner --pool {gpu} --address bbc1YOURADDRESS --backend opencl --device 0\n"
+        ));
+        out.push_str(
+            "\n## API\n\
+             - GET /stats\n\
+             - GET /api/stats\n\
+             - GET /api/ports\n\
+             - GET /api/miner/<bbc1...>\n\
+             - GET /llms.txt\n\
+             - GET /health\n",
+        );
+        out
     }
 
     /// Bounded read-only miner lookup.
@@ -297,6 +428,63 @@ impl Pool {
         let older_than = Self::now().saturating_sub(3600);
         self.store.prune_shares(older_than, keep)
     }
+
+    /// Install a work template in tests without talking to a node.
+    #[cfg(test)]
+    pub fn install_test_work(&self, work: PoolWork) -> Result<(), String> {
+        *self.work.lock().map_err(|_| "work lock")? = Some(work);
+        self.seen.lock().map_err(|_| "seen lock")?.clear();
+        Ok(())
+    }
+}
+
+/// `host:port` advertised to miners. Port `0` (ephemeral bind) falls back to `fallback_port`.
+pub fn advertised_endpoint(host: &str, bind: &str, fallback_port: u16) -> String {
+    let port = bind
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(fallback_port);
+    format!("{host}:{port}")
+}
+
+fn port_number(endpoint: &str, fallback: u16) -> u16 {
+    endpoint
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse().ok())
+        .unwrap_or(fallback)
+}
+
+fn port_entry(
+    cfg: &Config,
+    role: &str,
+    label: &str,
+    aliases: &[&str],
+    endpoint: &str,
+    start_difficulty: u64,
+    backend: &str,
+) -> Value {
+    let fallback = if role == "cpu" {
+        DEFAULT_CPU_PORT
+    } else {
+        DEFAULT_GPU_PORT
+    };
+    json!({
+        "role": role,
+        "aliases": aliases,
+        "label": label,
+        "host": endpoint.rsplit_once(':').map(|(h, _)| h).unwrap_or(endpoint),
+        "port": port_number(endpoint, fallback),
+        "endpoint": endpoint,
+        "start_difficulty": start_difficulty,
+        "min_difficulty": cfg.min_difficulty,
+        "max_difficulty": cfg.max_difficulty,
+        "backend": backend,
+        "miner_example": format!(
+            "bbc-pool-miner --pool {endpoint} --address bbc1… --backend {backend}{}",
+            if backend == "opencl" { " --device 0" } else { "" }
+        ),
+    })
 }
 
 /// Parse a 32-byte mix hash. Rejects bad hex before any share cache insert.
@@ -381,6 +569,8 @@ fn current_notify(pool: &Pool, range: nonce::NonceRange) -> Option<JobNotify> {
 
 struct StratumSession {
     authorized: Option<String>,
+    start_difficulty: u64,
+    resume_cap: Option<u64>,
     difficulty: u64,
     sent_difficulty: Option<u64>,
     /// Lowest difficulty still accepted for in-flight shares. This is the difficulty last
@@ -465,11 +655,12 @@ fn handle_stratum(
                 Ok(canonical) => {
                     session.authorized_once = true;
                     let stored = pool.store.worker_difficulty(&canonical).ok().flatten();
-                    session.difficulty = vardiff::resume_difficulty(
+                    session.difficulty = vardiff::resume_difficulty_capped(
                         stored,
-                        pool.cfg.start_difficulty,
+                        session.start_difficulty,
                         pool.cfg.min_difficulty,
                         pool.cfg.max_difficulty,
+                        session.resume_cap,
                     );
                     let _ = pool
                         .store
@@ -636,17 +827,30 @@ fn push_job<S: Write>(
     Ok(())
 }
 
-/// Serve one Stratum connection (plain TCP or TLS).
-pub fn serve_stratum_io<S: Read + Write>(pool: Arc<Pool>, mut stream: S) -> Result<(), String> {
+/// Serve one Stratum connection (plain TCP or TLS) using the GPU port defaults.
+pub fn serve_stratum_io<S: Read + Write>(pool: Arc<Pool>, stream: S) -> Result<(), String> {
+    let port = StratumPort::gpu(&pool.cfg);
+    serve_stratum_io_on(pool, stream, port)
+}
+
+/// Serve one Stratum connection with explicit per-port difficulty.
+pub fn serve_stratum_io_on<S: Read + Write>(
+    pool: Arc<Pool>,
+    mut stream: S,
+    port: StratumPort,
+) -> Result<(), String> {
     let mut buf = Vec::new();
     let prefix = pool.next_prefix();
+    let start = vardiff::clamp_difficulty(
+        port.start_difficulty,
+        pool.cfg.min_difficulty,
+        pool.cfg.max_difficulty,
+    );
     let mut session = StratumSession {
         authorized: None,
-        difficulty: vardiff::clamp_difficulty(
-            pool.cfg.start_difficulty,
-            pool.cfg.min_difficulty,
-            pool.cfg.max_difficulty,
-        ),
+        start_difficulty: start,
+        resume_cap: port.resume_cap,
+        difficulty: start,
         sent_difficulty: None,
         grace_difficulty: None,
         grace_until: None,
@@ -718,9 +922,18 @@ pub fn serve_stratum_io<S: Read + Write>(pool: Arc<Pool>, mut stream: S) -> Resu
     }
 }
 
-/// Handle one Stratum TCP connection (plain).
+/// Handle one Stratum TCP connection (plain) using the GPU port defaults.
 pub fn serve_stratum_conn(pool: Arc<Pool>, stream: TcpStream) -> Result<(), String> {
     serve_stratum_io(pool, stream)
+}
+
+/// Handle one Stratum TCP connection with explicit per-port difficulty.
+pub fn serve_stratum_conn_on(
+    pool: Arc<Pool>,
+    stream: TcpStream,
+    port: StratumPort,
+) -> Result<(), String> {
+    serve_stratum_io_on(pool, stream, port)
 }
 
 /// Load a rustls server config from PEM files.
@@ -804,16 +1017,39 @@ impl Drop for ConnGuard {
 }
 
 /// Bind and accept Stratum connections. When `tls` is set, each socket is wrapped in TLS.
+///
+/// Uses the GPU / high-hashrate start difficulty. Prefer [`listen_stratum_on`] when
+/// serving the CPU / agent port.
 pub fn listen_stratum(
     pool: Arc<Pool>,
     bind: &str,
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<(), String> {
+    let port = StratumPort::gpu(&pool.cfg);
+    listen_stratum_on(pool, bind, tls, port)
+}
+
+/// Bind and accept Stratum connections with explicit per-port difficulty.
+///
+/// Connection caps are shared across every listener on the same [`Pool`].
+pub fn listen_stratum_on(
+    pool: Arc<Pool>,
+    bind: &str,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    port: StratumPort,
+) -> Result<(), String> {
     let listener = TcpListener::bind(bind).map_err(|e| e.to_string())?;
-    let limiter = Arc::new(ConnLimiter::new(
-        pool.cfg.max_connections,
-        pool.cfg.max_connections_per_ip,
-    ));
+    serve_stratum_listener(pool, listener, tls, port)
+}
+
+/// Accept Stratum connections on an already-bound listener.
+pub fn serve_stratum_listener(
+    pool: Arc<Pool>,
+    listener: TcpListener,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    port: StratumPort,
+) -> Result<(), String> {
+    let limiter = pool.limiter.clone();
     for conn in listener.incoming() {
         let stream = conn.map_err(|e| e.to_string())?;
         let ip = stream
@@ -838,13 +1074,13 @@ pub fn listen_stratum(
                 match rustls::ServerConnection::new(cfg) {
                     Ok(conn) => {
                         let tls_stream = rustls::StreamOwned::new(conn, stream);
-                        if let Err(e) = serve_stratum_io(p, tls_stream) {
+                        if let Err(e) = serve_stratum_io_on(p, tls_stream, port) {
                             eprintln!("stratum: {e}");
                         }
                     }
                     Err(e) => eprintln!("tls accept: {e}"),
                 }
-            } else if let Err(e) = serve_stratum_conn(p, stream) {
+            } else if let Err(e) = serve_stratum_conn_on(p, stream, port) {
                 eprintln!("stratum: {e}");
             }
         });
@@ -1387,6 +1623,8 @@ mod tests {
     fn blank_session(difficulty: u64) -> StratumSession {
         StratumSession {
             authorized: None,
+            start_difficulty: difficulty,
+            resume_cap: None,
             difficulty,
             sent_difficulty: Some(difficulty),
             grace_difficulty: None,
@@ -1559,6 +1797,8 @@ mod tests {
             events_url: "http://127.0.0.1:8645/v1/events".into(),
             payout_address: payout.into(),
             stratum_bind: "127.0.0.1:0".into(),
+            cpu_stratum_bind: String::new(),
+            public_host: "pool.blazarforce.net".into(),
             stats_bind: "127.0.0.1:0".into(),
             db_path: db,
             tls_cert: None,
@@ -1566,6 +1806,7 @@ mod tests {
             payout_threshold: "1000000000000000".into(),
             dry_run_payouts: true,
             start_difficulty: 65_536,
+            cpu_start_difficulty: 1_024,
             min_difficulty: 1,
             max_difficulty: 1u64 << 48,
             vardiff_shares_per_min: 12,
@@ -1584,16 +1825,23 @@ mod tests {
     }
 
     fn read_json_line(stream: &mut std::net::TcpStream) -> serde_json::Value {
-        let mut buf = Vec::new();
+        read_json_line_buf(stream, &mut Vec::new())
+    }
+
+    fn read_json_line_buf(
+        stream: &mut std::net::TcpStream,
+        leftover: &mut Vec<u8>,
+    ) -> serde_json::Value {
         let mut tmp = [0u8; 512];
         loop {
-            let n = stream.read(&mut tmp).unwrap();
-            assert!(n > 0, "stratum closed");
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(i) = buf.iter().position(|b| *b == b'\n') {
-                let line = String::from_utf8_lossy(&buf[..=i]).trim().to_string();
+            if let Some(i) = leftover.iter().position(|b| *b == b'\n') {
+                let line = String::from_utf8_lossy(&leftover[..=i]).trim().to_string();
+                leftover.drain(..=i);
                 return serde_json::from_str(&line).unwrap();
             }
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "stratum closed");
+            leftover.extend_from_slice(&tmp[..n]);
         }
     }
 
@@ -1727,6 +1975,239 @@ mod tests {
         let hard = handle_stratum(&pool, &req, &mut session);
         assert_eq!(hard.err().as_deref(), Some("submit rate limit"));
         assert_eq!(HASHRATE_WINDOW_SECS, 300);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    fn spawn_port(pool: Arc<Pool>, port: StratumPort) -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = serve_stratum_listener(pool, listener, None, port);
+        });
+        addr
+    }
+
+    fn connect_stratum(addr: std::net::SocketAddr) -> std::net::TcpStream {
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+    }
+
+    struct Handshake {
+        difficulty: u64,
+        job_id: String,
+        nonce_start: u64,
+    }
+
+    fn handshake(client: &mut std::net::TcpStream, miner: &str) -> (Handshake, Vec<u8>) {
+        let mut leftover = Vec::new();
+        client
+            .write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")
+            .unwrap();
+        let _ = read_json_line_buf(client, &mut leftover);
+        let auth = format!(
+            "{{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"{miner}.rig1\",\"x\"]}}\n"
+        );
+        client.write_all(auth.as_bytes()).unwrap();
+        let mut difficulty = None;
+        let mut job = None;
+        for _ in 0..8 {
+            let v = read_json_line_buf(client, &mut leftover);
+            if v.get("method").and_then(Value::as_str) == Some("mining.set_difficulty") {
+                difficulty = v
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_u64);
+            }
+            if v.get("method").and_then(Value::as_str) == Some("mining.notify") {
+                let params = v.get("params").and_then(Value::as_array).cloned().unwrap();
+                let notify = bbc_pool_protocol::stratum::JobNotify::from_params(&params).unwrap();
+                job = Some(notify);
+            }
+            if difficulty.is_some() && job.is_some() {
+                break;
+            }
+        }
+        let job = job.expect("mining.notify");
+        let _ = (job.pow_preimage, job.height);
+        (
+            Handshake {
+                difficulty: difficulty.expect("mining.set_difficulty"),
+                job_id: job.job_id,
+                nonce_start: job.nonce_start,
+            },
+            leftover,
+        )
+    }
+
+    fn find_share(
+        work: &PoolWork,
+        nonce_start: u64,
+        meet: u64,
+        miss: Option<u64>,
+    ) -> (u64, String) {
+        let algo = ProgPow094::for_params(&bbc_types::params::ChainParams::mainnet()).unwrap();
+        let pre = work.pow_preimage;
+        for n in 0..200_000u64 {
+            let nonce = nonce_start.saturating_add(n);
+            let out = algo.evaluate(&pre, work.height, nonce).unwrap();
+            let meets = hash_meets_target(out.value, share_target(meet).0);
+            let misses = miss
+                .map(|d| !hash_meets_target(out.value, share_target(d).0))
+                .unwrap_or(true);
+            if meets && misses {
+                return (nonce, hex::encode(out.mix_hash.0));
+            }
+        }
+        panic!("no share found for difficulty {meet} miss {miss:?}");
+    }
+
+    fn submit_share(
+        client: &mut std::net::TcpStream,
+        leftover: &mut Vec<u8>,
+        miner: &str,
+        job_id: &str,
+        nonce: u64,
+        mix: &str,
+    ) -> serde_json::Value {
+        let req = format!(
+            "{{\"id\":3,\"method\":\"mining.submit\",\"params\":[\"{miner}.rig1\",\"{job_id}\",\"{nonce}\",\"{mix}\"]}}\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        loop {
+            let v = read_json_line_buf(client, leftover);
+            if v.get("id") == Some(&json!(3)) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn multi_port_listeners_use_per_port_start_difficulty() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let gpu_miner = encode_mainnet(&Address([0x51; 32]));
+        let cpu_miner = encode_mainnet(&Address([0x52; 32]));
+        let db = tmp_db("multi-port");
+        let mut cfg = pool_cfg(db.clone(), &payout);
+        cfg.stratum_bind = "127.0.0.1:3333".into();
+        cfg.cpu_stratum_bind = "127.0.0.1:3334".into();
+        cfg.start_difficulty = 65_536;
+        cfg.cpu_start_difficulty = 1_024;
+        let pool = Arc::new(Pool::new(cfg).unwrap());
+        pool.install_test_work(work::test_work(&payout)).unwrap();
+
+        let gpu_addr = spawn_port(pool.clone(), StratumPort::gpu(&pool.cfg));
+        let cpu_addr = spawn_port(pool.clone(), StratumPort::cpu(&pool.cfg));
+
+        let mut gpu = connect_stratum(gpu_addr);
+        let (gpu_hs, _) = handshake(&mut gpu, &gpu_miner);
+        assert_eq!(gpu_hs.difficulty, 65_536);
+
+        let mut cpu = connect_stratum(cpu_addr);
+        let (cpu_hs, _) = handshake(&mut cpu, &cpu_miner);
+        assert_eq!(cpu_hs.difficulty, 1_024);
+        assert_ne!(gpu_hs.nonce_start, cpu_hs.nonce_start);
+
+        drop(gpu);
+        drop(cpu);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn cpu_port_accepts_low_difficulty_share_gpu_port_rejects_it() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let cpu_miner = encode_mainnet(&Address([0x53; 32]));
+        let gpu_miner = encode_mainnet(&Address([0x54; 32]));
+        let db = tmp_db("share-ports");
+        let mut cfg = pool_cfg(db.clone(), &payout);
+        cfg.stratum_bind = "127.0.0.1:3333".into();
+        cfg.cpu_stratum_bind = "127.0.0.1:3334".into();
+        cfg.start_difficulty = 64;
+        cfg.cpu_start_difficulty = 1;
+        cfg.min_difficulty = 1;
+        let pool = Arc::new(Pool::new(cfg).unwrap());
+        let work = work::test_work(&payout);
+        pool.install_test_work(work.clone()).unwrap();
+
+        let gpu_addr = spawn_port(pool.clone(), StratumPort::gpu(&pool.cfg));
+        let cpu_addr = spawn_port(pool.clone(), StratumPort::cpu(&pool.cfg));
+
+        let mut cpu = connect_stratum(cpu_addr);
+        let (cpu_hs, mut cpu_left) = handshake(&mut cpu, &cpu_miner);
+        assert_eq!(cpu_hs.difficulty, 1);
+        let (cpu_nonce, cpu_mix) = find_share(&work, cpu_hs.nonce_start, 1, Some(64));
+        let accepted = submit_share(
+            &mut cpu,
+            &mut cpu_left,
+            &cpu_miner,
+            &cpu_hs.job_id,
+            cpu_nonce,
+            &cpu_mix,
+        );
+        assert_eq!(accepted.get("result"), Some(&json!(true)), "{accepted}");
+
+        let mut gpu = connect_stratum(gpu_addr);
+        let (gpu_hs, mut gpu_left) = handshake(&mut gpu, &gpu_miner);
+        assert_eq!(gpu_hs.difficulty, 64);
+        let (low_nonce, low_mix) = find_share(&work, gpu_hs.nonce_start, 1, Some(64));
+        let rejected = submit_share(
+            &mut gpu,
+            &mut gpu_left,
+            &gpu_miner,
+            &gpu_hs.job_id,
+            low_nonce,
+            &low_mix,
+        );
+        assert_eq!(rejected.get("result"), Some(&json!(false)), "{rejected}");
+        let err = rejected.get("error").cloned().unwrap_or(json!(null));
+        assert_eq!(err[1], json!("low difficulty share"));
+
+        let (gpu_nonce, gpu_mix) = find_share(&work, gpu_hs.nonce_start, 64, None);
+        let gpu_ok = submit_share(
+            &mut gpu,
+            &mut gpu_left,
+            &gpu_miner,
+            &gpu_hs.job_id,
+            gpu_nonce,
+            &gpu_mix,
+        );
+        assert_eq!(gpu_ok.get("result"), Some(&json!(true)), "{gpu_ok}");
+
+        let stats = pool.stats_json().unwrap();
+        assert_eq!(stats["shares"], json!(2));
+        assert_eq!(stats["workers"], json!(2));
+
+        drop(cpu);
+        drop(gpu);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn cpu_port_does_not_resume_stored_gpu_difficulty() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let miner = encode_mainnet(&Address([0x55; 32]));
+        let db = tmp_db("cpu-resume");
+        {
+            let store = Store::open(&db).unwrap();
+            store
+                .insert_share(&miner, "tmpl", 1, 40_000_000, 10, 1_700_000_000)
+                .unwrap();
+        }
+        let mut cfg = pool_cfg(db.clone(), &payout);
+        cfg.cpu_start_difficulty = 1_024;
+        let pool = Arc::new(Pool::new(cfg).unwrap());
+        pool.install_test_work(work::test_work(&payout)).unwrap();
+        let cpu_addr = spawn_port(pool.clone(), StratumPort::cpu(&pool.cfg));
+        let mut cpu = connect_stratum(cpu_addr);
+        let (hs, _) = handshake(&mut cpu, &miner);
+        assert_eq!(hs.difficulty, 1_024);
+        drop(cpu);
         let _ = std::fs::remove_file(&db);
     }
 }
