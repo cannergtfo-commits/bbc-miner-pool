@@ -32,6 +32,9 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/app.css", get(app_css))
         .route("/favicon.svg", get(favicon))
         .route("/stats", get(stats))
+        .route("/api/stats", get(stats))
+        .route("/api/ports", get(ports))
+        .route("/llms.txt", get(llms_txt))
         .route("/health", get(|| async { "ok" }))
         .route("/api/miner/{address}", get(miner_lookup))
         .with_state(pool)
@@ -58,6 +61,14 @@ async fn stats(State(pool): State<Arc<Pool>>) -> Response {
         Ok(v) => bounded_json(StatusCode::OK, v),
         Err(e) => bounded_json(StatusCode::OK, json!({ "error": e })),
     }
+}
+
+async fn ports(State(pool): State<Arc<Pool>>) -> Response {
+    bounded_json(StatusCode::OK, pool.ports_json())
+}
+
+async fn llms_txt(State(pool): State<Arc<Pool>>) -> Response {
+    asset("text/plain; charset=utf-8", pool.llms_txt())
 }
 
 async fn miner_lookup(State(pool): State<Arc<Pool>>, Path(address): Path<String>) -> Response {
@@ -101,8 +112,8 @@ fn bounded_json(status: StatusCode, v: Value) -> Response {
     }
 }
 
-fn asset(ctype: &'static str, body: &'static str) -> Response {
-    let mut res = Response::new(Body::from(body));
+fn asset(ctype: &'static str, body: impl Into<Body>) -> Response {
+    let mut res = Response::new(body.into());
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(ctype).unwrap_or(HeaderValue::from_static("text/plain")),
@@ -143,6 +154,9 @@ mod tests {
         assert!(!APP_JS.contains("innerHTML") && !APP_JS.contains("eval("));
         assert!(INDEX_HTML.contains(STATUS_BADGE));
         assert!(INDEX_HTML.contains("pool.blazarforce.net:3333"));
+        assert!(INDEX_HTML.contains("pool.blazarforce.net:3334"));
+        assert!(INDEX_HTML.contains("CPU / AI Agents"));
+        assert!(INDEX_HTML.contains("GPU / High Hashrate"));
         assert!(INDEX_HTML.contains("0%"));
         assert!(!APP_JS.to_ascii_lowercase().contains("price"));
     }

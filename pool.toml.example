@@ -2,12 +2,19 @@
 rpc_url = "http://127.0.0.1:8645/rpc"
 events_url = "http://127.0.0.1:8645/v1/events"
 payout_address = "bbc1REPLACE_WITH_POOL_ADDRESS"
+# GPU / high-hashrate Stratum. Existing miners keep using this port.
 stratum_bind = "0.0.0.0:3333"
+# CPU / AI-agent Stratum. Empty string disables the second port.
+cpu_stratum_bind = "0.0.0.0:3334"
+# Hostname advertised on the dashboard, /stats, /api/ports, and /llms.txt.
+public_host = "pool.blazarforce.net"
 stats_bind = "127.0.0.1:8080"
 db_path = "pool.sqlite"
 payout_threshold = "1000000000000000"
 dry_run_payouts = true
 start_difficulty = 65536
+# ~100 H/s CPU/agent miners find a share in about 10 seconds at this difficulty.
+cpu_start_difficulty = 1024
 min_difficulty = 1
 max_difficulty = 281474976710656
 vardiff_shares_per_min = 12

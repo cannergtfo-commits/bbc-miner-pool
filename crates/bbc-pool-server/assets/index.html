@@ -29,9 +29,16 @@
       <div class="status-line"><span id="statusdot" class="dot"></span><span id="statustext">Loading pool stats…</span></div>
     </div>
     <div class="hero-right connect">
-      <div class="label">Stratum</div>
-      <code id="endpoint">pool.blazarforce.net:3333</code>
-      <div class="hint">Quick connect: <span id="quick">bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1…</span></div>
+      <div class="connect-port" id="gpu-port">
+        <div class="label">GPU / High Hashrate (Port 3333)</div>
+        <code id="endpoint">pool.blazarforce.net:3333</code>
+        <div class="hint">Quick connect: <span id="quick">bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1… --backend opencl --device 0</span></div>
+      </div>
+      <div class="connect-port" id="cpu-port">
+        <div class="label">CPU / AI Agents (Port 3334)</div>
+        <code id="cpu-endpoint">pool.blazarforce.net:3334</code>
+        <div class="hint">CPU / agent connect: <span id="cpu-quick">bbc-pool-miner --pool pool.blazarforce.net:3334 --address bbc1… --backend cpu</span></div>
+      </div>
     </div>
   </section>
 

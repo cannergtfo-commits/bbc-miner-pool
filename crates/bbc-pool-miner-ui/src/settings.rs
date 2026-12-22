@@ -1,7 +1,8 @@
 //! Pool-miner UI settings.
 
 use bbc_pool_miner::{
-    DEFAULT_POOL, MinerConfig, engine::MAX_WORKER_LEN, sanitize_worker, validate_payout_address,
+    DEFAULT_CPU_POOL, DEFAULT_POOL, MinerConfig, engine::MAX_WORKER_LEN, sanitize_worker,
+    validate_payout_address,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -75,10 +76,11 @@ impl Settings {
 /// Load settings.
 ///
 /// A missing `settings.json` is a first launch: the pool is
-/// [`DEFAULT_POOL`], the worker name is this machine's hostname (or `rig1`),
-/// and the backend is `opencl` on device 0 when an OpenCL GPU is present.
-/// An existing file is used as saved. A file that cannot be parsed falls back
-/// to [`Settings::default`], which stays on CPU.
+/// [`DEFAULT_POOL`] for OpenCL and [`DEFAULT_CPU_POOL`] for CPU, the worker
+/// name is this machine's hostname (or `rig1`), and the backend is `opencl`
+/// on device 0 when an OpenCL GPU is present. An existing file is used as
+/// saved. A file that cannot be parsed falls back to [`Settings::default`],
+/// which stays on CPU.
 pub fn load(path: &Path) -> Settings {
     load_with_opencl(path, !bbc_pool_miner::gpu_inventory().opencl.is_empty())
 }
@@ -95,6 +97,11 @@ pub fn load_with_opencl(path: &Path, opencl_gpu: bool) -> Settings {
 /// First-launch settings. `opencl_gpu` selects the OpenCL backend on device 0.
 fn fresh_settings(opencl_gpu: bool) -> Settings {
     Settings {
+        pool: if opencl_gpu {
+            DEFAULT_POOL.into()
+        } else {
+            DEFAULT_CPU_POOL.into()
+        },
         backend: if opencl_gpu {
             "opencl".into()
         } else {
@@ -285,7 +292,8 @@ mod tests {
         let cpu = fresh_settings(false);
         assert_eq!(cpu.backend, "cpu");
         assert_eq!(cpu.device, 0);
-        assert_eq!(cpu.pool, DEFAULT_POOL);
+        assert_eq!(cpu.pool, DEFAULT_CPU_POOL);
+        assert_eq!(cpu.pool, "pool.blazarforce.net:3334");
 
         let gpu = fresh_settings(true);
         assert_eq!(gpu.backend, "opencl");
