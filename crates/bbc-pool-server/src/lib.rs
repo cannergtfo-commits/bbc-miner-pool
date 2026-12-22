@@ -55,8 +55,13 @@ const MAX_INVALID_SHARES: u32 = 32;
 /// before it can read `mining.set_difficulty`. The floor does not walk up when vardiff
 /// doubles several times inside one burst.
 const VARDIFF_GRACE_SECS: u64 = 15;
-/// Maximum `mining.submit` calls per connection per minute.
-const MAX_SUBMITS_PER_MIN: usize = 120;
+/// Soft `mining.submit` cap per connection per minute. Excess submits are rejected
+/// without disconnecting so a vardiff ramp burst cannot kick an honest GPU.
+const MAX_SUBMITS_PER_MIN: usize = 180;
+/// Hard `mining.submit` cap per connection per minute. Crossing this still disconnects.
+const HARD_SUBMITS_PER_MIN: usize = 360;
+/// Hashrate averaging window for `/stats` and per-miner lookup.
+const HASHRATE_WINDOW_SECS: u64 = 300;
 
 /// Submitted share fields from `mining.submit`.
 struct ShareSubmit<'a> {
@@ -236,7 +241,7 @@ impl Pool {
     pub fn stats_json(&self) -> Result<Value, String> {
         let s = self.store.stats(self.cfg.stats_miner_limit)?;
         let height = self.current_work().map(|w| w.height).unwrap_or(0);
-        let window = 60u64;
+        let window = HASHRATE_WINDOW_SECS;
         let since = Self::now().saturating_sub(window);
         let diff = self.store.difficulty_since(since)?;
         // Share difficulty `d` targets `floor((2^256-1)/d)`, so expected hashes ≈ d.
@@ -264,7 +269,7 @@ impl Pool {
             return Err("address too long".into());
         }
         let canonical = authorize_miner(raw_address, self.cfg.payout_contract.as_deref())?;
-        let window = 60u64;
+        let window = HASHRATE_WINDOW_SECS;
         let now = Self::now();
         let mut row = self.store.miner_lookup(
             &canonical,
@@ -459,6 +464,16 @@ fn handle_stratum(
             match authorize_miner(addr, pool.cfg.payout_contract.as_deref()) {
                 Ok(canonical) => {
                     session.authorized_once = true;
+                    let stored = pool.store.worker_difficulty(&canonical).ok().flatten();
+                    session.difficulty = vardiff::resume_difficulty(
+                        stored,
+                        pool.cfg.start_difficulty,
+                        pool.cfg.min_difficulty,
+                        pool.cfg.max_difficulty,
+                    );
+                    let _ = pool
+                        .store
+                        .touch_worker(&canonical, session.difficulty, Pool::now());
                     session.authorized = Some(canonical);
                     Ok(Some(StratumResponse {
                         id: req.id.clone(),
@@ -490,8 +505,26 @@ fn handle_stratum(
             {
                 session.submit_times.pop_front();
             }
-            if session.submit_times.len() > MAX_SUBMITS_PER_MIN {
+            if session.submit_times.len() > HARD_SUBMITS_PER_MIN {
                 return Err("submit rate limit".into());
+            }
+            if session.submit_times.len() > MAX_SUBMITS_PER_MIN {
+                // Count the burst toward vardiff so difficulty still climbs, then reject
+                // this submit without disconnecting.
+                let next = vardiff::adjust(
+                    session.difficulty,
+                    session.submit_times.len() as u64,
+                    pool.cfg.vardiff_shares_per_min,
+                    pool.cfg.min_difficulty,
+                    pool.cfg.max_difficulty,
+                );
+                raise_vardiff(session, next, now);
+                let _ = pool.store.touch_worker(&addr, session.difficulty, now);
+                return Ok(Some(StratumResponse {
+                    id: req.id.clone(),
+                    result: Some(json!(false)),
+                    error: Some(json!([23, "submit rate limit", Value::Null])),
+                }));
             }
             let job = req.params.get(1).and_then(Value::as_str).unwrap_or("");
             let nonce = req
@@ -521,12 +554,17 @@ fn handle_stratum(
                     {
                         session.share_times.pop_front();
                     }
+                    let observed =
+                        (session.share_times.len() as u64).max(session.submit_times.len() as u64);
                     let next = vardiff::adjust(
                         session.difficulty,
-                        session.share_times.len() as u64,
+                        observed,
                         pool.cfg.vardiff_shares_per_min,
+                        pool.cfg.min_difficulty,
+                        pool.cfg.max_difficulty,
                     );
                     raise_vardiff(session, next, now);
+                    let _ = pool.store.touch_worker(&addr, session.difficulty, now);
                     Ok(Some(StratumResponse {
                         id: req.id.clone(),
                         result: Some(json!(true)),
@@ -572,6 +610,11 @@ fn push_job<S: Write>(
     stream: &mut S,
     session: &mut StratumSession,
 ) -> Result<(), String> {
+    // Announce difficulty before the job so a reconnecting GPU never starts at difficulty 1.
+    if session.sent_difficulty != Some(session.difficulty) {
+        send_difficulty(stream, session.difficulty)?;
+        session.sent_difficulty = Some(session.difficulty);
+    }
     let seq = pool.job_seq();
     if seq != session.last_job {
         let Some(job) = current_notify(pool, session.range) else {
@@ -588,13 +631,7 @@ fn push_job<S: Write>(
         session.last_job = seq;
         session.grace_difficulty = None;
         session.grace_until = None;
-        send_difficulty(stream, session.difficulty)?;
-        session.sent_difficulty = Some(session.difficulty);
         return Ok(());
-    }
-    if session.sent_difficulty != Some(session.difficulty) {
-        send_difficulty(stream, session.difficulty)?;
-        session.sent_difficulty = Some(session.difficulty);
     }
     Ok(())
 }
@@ -605,7 +642,11 @@ pub fn serve_stratum_io<S: Read + Write>(pool: Arc<Pool>, mut stream: S) -> Resu
     let prefix = pool.next_prefix();
     let mut session = StratumSession {
         authorized: None,
-        difficulty: pool.cfg.start_difficulty.max(1),
+        difficulty: vardiff::clamp_difficulty(
+            pool.cfg.start_difficulty,
+            pool.cfg.min_difficulty,
+            pool.cfg.max_difficulty,
+        ),
         sent_difficulty: None,
         grace_difficulty: None,
         grace_until: None,
@@ -1313,6 +1354,7 @@ mod tests {
     use super::*;
     use bbc_crypto::Address;
     use bbc_pool_protocol::difficulty::share_target;
+    use std::io::{Read, Write};
 
     #[test]
     fn authorize_rejects_zero_and_contract() {
@@ -1379,7 +1421,13 @@ mod tests {
                 "share {i} rejected at difficulty {} grace {prev:?}",
                 session.difficulty
             );
-            let next = vardiff::adjust(session.difficulty, session.share_times.len() as u64, 12);
+            let next = vardiff::adjust(
+                session.difficulty,
+                session.share_times.len() as u64,
+                12,
+                1,
+                vardiff::DEFAULT_MAX_DIFFICULTY,
+            );
             raise_vardiff(&mut session, next, now);
         }
         assert!(session.difficulty > 1, "vardiff did not rise");
@@ -1490,5 +1538,195 @@ mod tests {
     fn payout_valid_until_is_height_plus_120() {
         assert_eq!(payout_valid_until(10), 130);
         assert_eq!(payout_valid_until(0), 120);
+    }
+
+    fn tmp_db(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bbc-pool-lib-{name}-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&dir);
+        dir
+    }
+
+    fn pool_cfg(db: std::path::PathBuf, payout: &str) -> Config {
+        Config {
+            rpc_url: "http://127.0.0.1:8645/rpc".into(),
+            events_url: "http://127.0.0.1:8645/v1/events".into(),
+            payout_address: payout.into(),
+            stratum_bind: "127.0.0.1:0".into(),
+            stats_bind: "127.0.0.1:0".into(),
+            db_path: db,
+            tls_cert: None,
+            tls_key: None,
+            payout_threshold: "1000000000000000".into(),
+            dry_run_payouts: true,
+            start_difficulty: 65_536,
+            min_difficulty: 1,
+            max_difficulty: 1u64 << 48,
+            vardiff_shares_per_min: 12,
+            pplns_window: 2_000,
+            payout_contract: None,
+            payout_key_file: None,
+            poll_ms: 2_000,
+            max_connections: 32,
+            max_connections_per_ip: 8,
+            auth_timeout_secs: 15,
+            idle_timeout_secs: 300,
+            max_line_bytes: 16 * 1024,
+            max_seen_shares: 1024,
+            stats_miner_limit: 50,
+        }
+    }
+
+    fn read_json_line(stream: &mut std::net::TcpStream) -> serde_json::Value {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "stratum closed");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..=i]).trim().to_string();
+                return serde_json::from_str(&line).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn returning_worker_resumes_stored_difficulty() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let miner = encode_mainnet(&Address([0x43; 32]));
+        let db = tmp_db("resume");
+        {
+            let store = Store::open(&db).unwrap();
+            store
+                .insert_share(&miner, "tmpl", 1, 40_000_000, 10, 1_700_000_000)
+                .unwrap();
+        }
+        let pool = Arc::new(Pool::new(pool_cfg(db.clone(), &payout)).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool_srv = pool.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = serve_stratum_conn(pool_srv, stream);
+        });
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")
+            .unwrap();
+        let _ = read_json_line(&mut client);
+        let auth = format!(
+            "{{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"{miner}.rig1\",\"x\"]}}\n"
+        );
+        client.write_all(auth.as_bytes()).unwrap();
+        let mut saw_diff = None;
+        for _ in 0..4 {
+            let v = read_json_line(&mut client);
+            if v.get("method").and_then(Value::as_str) == Some("mining.set_difficulty") {
+                saw_diff = v
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_u64);
+                break;
+            }
+        }
+        assert_eq!(saw_diff, Some(40_000_000));
+        drop(client);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn new_worker_starts_at_configured_difficulty() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let miner = encode_mainnet(&Address([0x44; 32]));
+        let db = tmp_db("start-diff");
+        let pool = Arc::new(Pool::new(pool_cfg(db.clone(), &payout)).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool_srv = pool.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = serve_stratum_conn(pool_srv, stream);
+        });
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n")
+            .unwrap();
+        let _ = read_json_line(&mut client);
+        let auth = format!(
+            "{{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"{miner}.rig1\",\"x\"]}}\n"
+        );
+        client.write_all(auth.as_bytes()).unwrap();
+        let mut saw_diff = None;
+        for _ in 0..4 {
+            let v = read_json_line(&mut client);
+            if v.get("method").and_then(Value::as_str) == Some("mining.set_difficulty") {
+                saw_diff = v
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_u64);
+                break;
+            }
+        }
+        assert_eq!(saw_diff, Some(65_536));
+        drop(client);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn submit_rate_soft_rejects_before_disconnect() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let miner = encode_mainnet(&Address([0x45; 32]));
+        let db = tmp_db("rate");
+        let pool = Pool::new(pool_cfg(db.clone(), &payout)).unwrap();
+        let mut session = blank_session(65_536);
+        session.authorized = Some(miner.clone());
+        session.authorized_once = true;
+        let now = Pool::now();
+        for _ in 0..MAX_SUBMITS_PER_MIN {
+            session.submit_times.push_back(now);
+        }
+        let req = StratumRequest {
+            id: Some(json!(3)),
+            method: "mining.submit".into(),
+            params: vec![
+                json!(format!("{miner}.rig1")),
+                json!("1"),
+                json!("1"),
+                json!("00"),
+            ],
+        };
+        let soft = handle_stratum(&pool, &req, &mut session).unwrap();
+        let soft = soft.expect("soft reject response");
+        assert_eq!(soft.result, Some(json!(false)));
+        let err = soft.error.expect("soft reject error");
+        assert_eq!(err[1], json!("submit rate limit"));
+        while session.submit_times.len() < HARD_SUBMITS_PER_MIN {
+            session.submit_times.push_back(now);
+        }
+        let hard = handle_stratum(&pool, &req, &mut session);
+        assert_eq!(hard.err().as_deref(), Some("submit rate limit"));
+        assert_eq!(HASHRATE_WINDOW_SECS, 300);
+        let _ = std::fs::remove_file(&db);
     }
 }

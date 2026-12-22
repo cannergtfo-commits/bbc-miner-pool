@@ -126,6 +126,7 @@ The server:
 - speaks Stratum-v1 as newline-delimited JSON-RPC over TCP, or TLS when `tls_cert` and `tls_key` are set (`mining.subscribe`, `mining.authorize`, `mining.notify`, `mining.set_difficulty`, `mining.submit`)
 - caps Stratum connections globally and per IP, enforces auth/idle timeouts, and bounds line size
 - validates `bbc1…` payout addresses on authorize, rejecting the zero address and the payout contract
+- resumes a returning worker at its last saved vardiff difficulty and starts new workers at `start_difficulty` (default 65,536), with vardiff ranging up to `max_difficulty` (default `1 << 48`)
 - checks shares with `bbc-pow` (ProgPoW light cache only; the pool never builds the ~3 GiB DAG)
 - validates mix/PoW before recording `(template, nonce)` and submits full-target solutions with `bbc_submitWork`
 - stores workers, shares, rounds/blocks, and PPLNS credits in SQLite

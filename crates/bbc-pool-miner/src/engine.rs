@@ -37,10 +37,10 @@ pub const DEFAULT_BATCH: u64 = 32;
 pub const GPU_STEP: u64 = 1 << 20;
 /// GPU hashes between Stop, `mining.set_difficulty`, and new-job checks.
 ///
-/// `bbc-miner-gpu` sizes each launch to about 100 ms, but that loop cannot see a new
-/// share target. The worker returns here so a difficulty raise or a new job drops the
-/// rest of the old batch instead of submitting it.
-pub const GPU_CHECK_CHUNK: u64 = 1 << 15;
+/// 262,144 nonces is about 30–50 ms on a 5–8 MH/s GPU, matching solo launch efficiency
+/// while keeping Stop Mining under 100 ms. The worker returns here so a difficulty
+/// raise or a new job drops the rest of the old batch instead of submitting it.
+pub const GPU_CHECK_CHUNK: u64 = 1 << 18;
 /// Shares written per Stratum turn. The next turn reads `mining.set_difficulty` before
 /// any further submit, so a diff-1 OpenCL burst cannot flood the pool.
 const SUBMIT_BATCH: usize = 4;
@@ -550,6 +550,193 @@ impl Telemetry {
     }
 }
 
+/// CPU or GPU workers that stay alive across Stratum reconnects.
+///
+/// Opening an OpenCL device and building the epoch DAG is expensive. The UI keeps one
+/// runtime for the whole Start Mining period and only drops it when the user clicks Stop.
+pub struct SessionRuntime {
+    shared: Shared,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl SessionRuntime {
+    /// Open the backend and spawn search workers. The GPU DAG is built on the first job.
+    pub fn start(
+        cfg: &MinerConfig,
+        control: &SessionControl,
+        telemetry: &Telemetry,
+    ) -> Result<Self, String> {
+        if let Err(e) = cfg.validate() {
+            telemetry.set_error(&e);
+            control.unwind();
+            return Err(e);
+        }
+        let gpu = if cfg.backend == "cpu" {
+            None
+        } else {
+            match backend_from_name(&cfg.backend, cfg.device) {
+                Ok(gpu) => {
+                    telemetry.log(
+                        "info",
+                        "status",
+                        &format!(
+                            "Using {} device {} ({}). The first job builds the epoch DAG on the GPU.",
+                            cfg.backend,
+                            cfg.device,
+                            gpu.device_label()
+                        ),
+                    );
+                    Some(gpu)
+                }
+                Err(e) => {
+                    telemetry.set_error(&e);
+                    control.unwind();
+                    return Err(e);
+                }
+            }
+        };
+
+        let fatal = Arc::new(Mutex::new(None));
+        let state = Arc::new(Mutex::new(JobState::new()));
+        let hashes = Arc::new(AtomicU64::new(0));
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let started = Instant::now();
+        let mut workers = Vec::new();
+        if let Some(gpu) = gpu {
+            let state = state.clone();
+            let hashes = hashes.clone();
+            let found = found.clone();
+            let control = control.clone();
+            let fatal = fatal.clone();
+            workers.push(std::thread::spawn(move || {
+                worker_loop(
+                    gpu, 0, 1, GPU_STEP, state, hashes, found, control, true, fatal,
+                );
+            }));
+        } else {
+            let cpu = match CpuBackend::new() {
+                Ok(cpu) => cpu,
+                Err(e) => {
+                    telemetry.set_error(&e);
+                    control.unwind();
+                    return Err(e);
+                }
+            };
+            let threads = cfg.threads.max(1);
+            for index in 0..threads {
+                let cpu = cpu.clone();
+                let state = state.clone();
+                let hashes = hashes.clone();
+                let found = found.clone();
+                let control = control.clone();
+                let fatal = fatal.clone();
+                let batch = cfg.batch;
+                workers.push(std::thread::spawn(move || {
+                    worker_loop(
+                        Box::new(cpu),
+                        index,
+                        threads,
+                        batch,
+                        state,
+                        hashes,
+                        found,
+                        control,
+                        false,
+                        fatal,
+                    );
+                }));
+            }
+        }
+        Ok(Self {
+            shared: Shared {
+                state,
+                hashes,
+                found,
+                fatal,
+                started,
+            },
+            workers,
+        })
+    }
+
+    /// Connect, authorize, and mine until the pool drops the socket or Stop is requested.
+    ///
+    /// A retryable disconnect leaves the GPU workers running with no current job.
+    pub fn run_connection(
+        &self,
+        cfg: &MinerConfig,
+        control: &SessionControl,
+        telemetry: &Telemetry,
+    ) -> Result<(), String> {
+        let outcome = (|| {
+            if control.user_stopped() {
+                return Ok(());
+            }
+            if let Some(e) = take_fatal(&self.shared.fatal) {
+                return if control.user_stopped() {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
+            }
+            telemetry.set_state("connecting", "Connecting to the pool…");
+            telemetry.log(
+                "info",
+                "status",
+                &format!(
+                    "Connecting to {} ({})",
+                    cfg.pool,
+                    if cfg.tls { "TLS" } else { "plain TCP" }
+                ),
+            );
+            let stream = match connect_pool(&cfg.pool, control) {
+                Ok(stream) => stream,
+                Err(e) if io_stopped(control, &e) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = prepare_stream(&stream, control) {
+                if io_stopped(control, &e) {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            let exit = if cfg.tls {
+                run_tls_tcp(cfg, control, telemetry, stream, &self.shared)
+            } else {
+                run_connected(cfg, control, telemetry, stream, &self.shared)
+            };
+            control.detach_stream();
+            match exit {
+                SessionExit::Stopped => Ok(()),
+                SessionExit::Fatal(e) => {
+                    telemetry.set_error(&e);
+                    Err(e)
+                }
+                SessionExit::Retry(msg) => {
+                    clear_work(&self.shared.state, &self.shared.found);
+                    Err(msg)
+                }
+            }
+        })();
+
+        if control.user_stopped() {
+            Ok(())
+        } else {
+            control.disarm();
+            finish_outcome(outcome, telemetry, &self.shared.fatal)
+        }
+    }
+
+    /// Stop search workers and release the GPU context / DAG.
+    pub fn shutdown(self, control: &SessionControl, telemetry: &Telemetry) {
+        control.unwind();
+        join_workers(self.workers);
+        if control.user_stopped() {
+            telemetry.mark_idle();
+        }
+    }
+}
+
 /// Run one mining session until the user stops it or a fatal error occurs.
 ///
 /// A dropped connection is returned to the caller, which retries. Stop shuts the socket
@@ -561,156 +748,16 @@ pub fn run_session(
     control: SessionControl,
     telemetry: Telemetry,
 ) -> Result<(), String> {
-    if let Err(e) = cfg.validate() {
-        telemetry.set_error(&e);
-        control.unwind();
-        return Err(e);
-    }
-    telemetry.set_state("connecting", "Connecting to the pool…");
-    telemetry.log(
-        "info",
-        "status",
-        &format!(
-            "Connecting to {} ({})",
-            cfg.pool,
-            if cfg.tls { "TLS" } else { "plain TCP" }
-        ),
-    );
-
-    let gpu = if cfg.backend == "cpu" {
-        None
-    } else {
-        match backend_from_name(&cfg.backend, cfg.device) {
-            Ok(gpu) => {
-                telemetry.log(
-                    "info",
-                    "status",
-                    &format!(
-                        "Using {} device {} ({}). The first job builds the epoch DAG on the GPU.",
-                        cfg.backend,
-                        cfg.device,
-                        gpu.device_label()
-                    ),
-                );
-                Some(gpu)
-            }
-            Err(e) => {
-                telemetry.set_error(&e);
-                control.unwind();
-                return Err(e);
-            }
-        }
-    };
-
-    let fatal = Arc::new(Mutex::new(None));
-    let state = Arc::new(Mutex::new(JobState::new()));
-    let hashes = Arc::new(AtomicU64::new(0));
-    let found = Arc::new(Mutex::new(Vec::new()));
-    let started = Instant::now();
-    let mut workers = Vec::new();
-    if let Some(gpu) = gpu {
-        let state = state.clone();
-        let hashes = hashes.clone();
-        let found = found.clone();
-        let control = control.clone();
-        let fatal = fatal.clone();
-        workers.push(std::thread::spawn(move || {
-            worker_loop(
-                gpu, 0, 1, GPU_STEP, state, hashes, found, control, true, fatal,
-            );
-        }));
-    } else {
-        let cpu = match CpuBackend::new() {
-            Ok(cpu) => cpu,
-            Err(e) => {
-                telemetry.set_error(&e);
-                control.unwind();
-                return Err(e);
-            }
-        };
-        let threads = cfg.threads.max(1);
-        for index in 0..threads {
-            let cpu = cpu.clone();
-            let state = state.clone();
-            let hashes = hashes.clone();
-            let found = found.clone();
-            let control = control.clone();
-            let fatal = fatal.clone();
-            let batch = cfg.batch;
-            workers.push(std::thread::spawn(move || {
-                worker_loop(
-                    Box::new(cpu),
-                    index,
-                    threads,
-                    batch,
-                    state,
-                    hashes,
-                    found,
-                    control,
-                    false,
-                    fatal,
-                );
-            }));
-        }
-    }
-
-    let shared = Shared {
-        state,
-        hashes,
-        found,
-        fatal,
-        started,
-    };
-    let outcome = (|| {
-        if control.user_stopped() {
-            return Ok(());
-        }
-        if let Some(e) = take_fatal(&shared.fatal) {
-            return if control.user_stopped() {
-                Ok(())
-            } else {
-                Err(e)
-            };
-        }
-        telemetry.set_state("connecting", "Connecting to the pool…");
-        let stream = match connect_pool(&cfg.pool, &control) {
-            Ok(stream) => stream,
-            Err(e) if io_stopped(&control, &e) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        if let Err(e) = prepare_stream(&stream, &control) {
-            if io_stopped(&control, &e) {
-                return Ok(());
-            }
-            return Err(e);
-        }
-        let exit = if cfg.tls {
-            run_tls_tcp(&cfg, &control, &telemetry, stream, &shared)
-        } else {
-            run_connected(&cfg, &control, &telemetry, stream, &shared)
-        };
-        control.detach_stream();
-        match exit {
-            SessionExit::Stopped => Ok(()),
-            SessionExit::Fatal(e) => {
-                telemetry.set_error(&e);
-                Err(e)
-            }
-            SessionExit::Retry(msg) => {
-                clear_work(&shared.state, &shared.found);
-                Err(msg)
-            }
-        }
-    })();
-
-    control.unwind();
-    join_workers(workers);
-    if control.user_stopped() {
+    let runtime = SessionRuntime::start(&cfg, &control, &telemetry)?;
+    let outcome = runtime.run_connection(&cfg, &control, &telemetry);
+    let user_stopped = control.user_stopped();
+    runtime.shutdown(&control, &telemetry);
+    if user_stopped {
         telemetry.mark_idle();
         Ok(())
     } else {
         control.disarm();
-        finish_outcome(outcome, &telemetry, &shared.fatal)
+        outcome
     }
 }
 
@@ -1470,7 +1517,7 @@ mod tests {
     }
 
     fn job(id: &str) -> JobNotify {
-        let net = bbc_pool_protocol::difficulty::target_hex(share_target(1 << 20).0);
+        let net = bbc_pool_protocol::difficulty::target_hex(share_target(1 << 48).0);
         JobNotify {
             job_id: id.into(),
             template: "aa".repeat(32),
@@ -1488,6 +1535,12 @@ mod tests {
         share_target(2)
             .0
             .saturating_add(bbc_types::U256::from(1u64))
+    }
+
+    #[test]
+    fn gpu_check_chunk_matches_solo_efficiency() {
+        assert_eq!(GPU_CHECK_CHUNK, 262_144);
+        assert_eq!(crate::backend::gpu_stop_chunk(), 262_144);
     }
 
     #[test]
@@ -1829,5 +1882,92 @@ mod tests {
             t0.elapsed()
         );
         assert_eq!(tel.snapshot().state, "idle");
+    }
+
+    fn silent_pool_n(listener: std::net::TcpListener, done: &AtomicBool, sessions: u32) {
+        listener.set_nonblocking(true).unwrap();
+        let mut served = 0u32;
+        while served < sessions && !done.load(Ordering::SeqCst) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if done.load(Ordering::SeqCst) || Instant::now() > deadline {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((sock, _)) => break sock,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"{}\n");
+            let _ = stream.flush();
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"{\"id\":2,\"result\":true,\"error\":null}\n");
+            let _ = stream.flush();
+            served = served.saturating_add(1);
+            if served < sessions {
+                // Drop the first connection so the runtime has to reconnect.
+                drop(stream);
+                continue;
+            }
+            let end = Instant::now() + Duration::from_secs(5);
+            while !done.load(Ordering::SeqCst) && Instant::now() < end {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_keeps_workers_across_reconnect_and_stop_returns_idle() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = done.clone();
+        let server = std::thread::spawn(move || silent_pool_n(listener, &done_srv, 2));
+        let cfg = cfg_for(&addr.to_string());
+        let control = SessionControl::new();
+        let tel = Telemetry::new(&cfg);
+        let runtime = SessionRuntime::start(&cfg, &control, &tel).unwrap();
+        let first = runtime.run_connection(&cfg, &control, &tel);
+        assert!(
+            first.is_err(),
+            "first pool drop should be retryable: {first:?}"
+        );
+        assert!(!control.user_stopped());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c2 = control.clone();
+        let t2 = tel.clone();
+        let cfg2 = cfg.clone();
+        std::thread::spawn(move || {
+            let result = runtime.run_connection(&cfg2, &c2, &t2);
+            runtime.shutdown(&c2, &t2);
+            let _ = tx.send(result);
+        });
+        let wait = Instant::now();
+        loop {
+            let snap = tel.snapshot();
+            if snap.state == "mining" || wait.elapsed() > Duration::from_secs(3) {
+                assert_eq!(snap.state, "mining", "{}", snap.status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        control.stop();
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop did not unblock the second session");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tel.snapshot().state, "idle");
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }

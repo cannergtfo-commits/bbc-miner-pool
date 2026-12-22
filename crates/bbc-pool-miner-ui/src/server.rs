@@ -10,8 +10,8 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bbc_pool_miner::{
-    MinerEvent, MinerSnapshot, SessionControl, Telemetry, clean_text, gpu_inventory, run_session,
-    validate_payout_address,
+    MinerEvent, MinerSnapshot, SessionControl, SessionRuntime, Telemetry, clean_text,
+    gpu_inventory, validate_payout_address,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,6 +26,28 @@ const APP_CSS: &str = include_str!("../assets/app.css");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
 
 const MAX_BODY: usize = 16 * 1024;
+/// After a session stays authorized this long, reconnect backoff resets to 1s.
+const HEALTHY_SESSION: Duration = Duration::from_secs(15);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Next reconnect wait after a disconnect. A healthy authorized session resets to 1s.
+fn backoff_after_disconnect(current: Duration, authorized_for: Option<Duration>) -> Duration {
+    if authorized_for.is_some_and(|d| d >= HEALTHY_SESSION) {
+        INITIAL_BACKOFF
+    } else {
+        current.max(INITIAL_BACKOFF)
+    }
+}
+
+/// Double the reconnect wait, capped at 30s.
+fn doubled_backoff(current: Duration) -> Duration {
+    let ms = current
+        .as_millis()
+        .saturating_mul(2)
+        .min(MAX_BACKOFF.as_millis());
+    Duration::from_millis(u64::try_from(ms).unwrap_or(30_000))
+}
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// Serve configuration.
@@ -325,33 +347,39 @@ impl App {
         let c = control.clone();
         let t = telemetry.clone();
         let join = std::thread::spawn(move || {
-            // One session returns when the pool drops the connection. Retry with a bounded
-            // backoff that Stop wakes immediately. Fatal errors (bad GPU, rejected auth)
-            // leave the telemetry state at `error` and are not retried.
-            let mut backoff = Duration::from_secs(1);
-            let max_backoff = Duration::from_secs(30);
+            // Workers and the GPU DAG stay open across reconnects. Stop shuts them down.
+            // Fatal errors (bad GPU, rejected auth) leave telemetry at `error` and are
+            // not retried. A healthy authorized session resets backoff to 1s.
+            let runtime = match SessionRuntime::start(&cfg, &c, &t) {
+                Ok(runtime) => runtime,
+                Err(_) => return,
+            };
+            let mut backoff = INITIAL_BACKOFF;
             loop {
                 if c.user_stopped() {
                     break;
                 }
-                match run_session(cfg.clone(), c.clone(), t.clone()) {
+                let started = Instant::now();
+                match runtime.run_connection(&cfg, &c, &t) {
                     Ok(()) => break,
                     Err(_) if c.user_stopped() => break,
                     Err(_) if t.snapshot().state == "error" => break,
                     Err(e) => {
+                        let authorized_for = if t.snapshot().state == "mining" {
+                            Some(started.elapsed())
+                        } else {
+                            None
+                        };
+                        backoff = backoff_after_disconnect(backoff, authorized_for);
                         t.note_retry(&e);
                         if c.wait_for_stop(backoff) {
                             break;
                         }
-                        let ms = backoff
-                            .as_millis()
-                            .saturating_mul(2)
-                            .min(max_backoff.as_millis());
-                        let ms = u64::try_from(ms).unwrap_or(30_000);
-                        backoff = Duration::from_millis(ms);
+                        backoff = doubled_backoff(backoff);
                     }
                 }
             }
+            runtime.shutdown(&c, &t);
             if t.snapshot().state != "error" {
                 t.mark_idle();
             }
@@ -858,5 +886,21 @@ mod tests {
             "stop took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn reconnect_backoff_resets_after_a_healthy_session() {
+        let grown = doubled_backoff(doubled_backoff(INITIAL_BACKOFF));
+        assert_eq!(grown, Duration::from_secs(4));
+        assert_eq!(
+            backoff_after_disconnect(grown, Some(Duration::from_secs(15))),
+            INITIAL_BACKOFF
+        );
+        assert_eq!(
+            backoff_after_disconnect(grown, Some(Duration::from_secs(14))),
+            grown
+        );
+        assert_eq!(backoff_after_disconnect(grown, None), grown);
+        assert_eq!(doubled_backoff(Duration::from_secs(16)), MAX_BACKOFF);
     }
 }
