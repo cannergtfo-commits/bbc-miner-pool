@@ -74,7 +74,7 @@ fn run() -> Result<(), String> {
             }
             last = logs.len();
             let snap = tel.snapshot();
-            if snap.state == "stopped" || snap.state == "error" {
+            if matches!(snap.state.as_str(), "stopped" | "idle" | "error") {
                 break;
             }
         }

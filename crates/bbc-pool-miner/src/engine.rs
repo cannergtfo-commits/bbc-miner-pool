@@ -1,6 +1,6 @@
 //! Stratum session: connect, authorize, mine the assigned nonce partition, submit shares.
 
-use crate::backend::{CpuBackend, MineBackend, backend_from_name};
+use crate::backend::{Candidate, CpuBackend, MineBackend, backend_from_name};
 use crate::tls::{client_config, pool_host};
 use bbc_crypto::Hash32;
 use bbc_pool_protocol::difficulty::{hash_meets_target, parse_target_hex, share_target};
@@ -8,12 +8,22 @@ use bbc_pool_protocol::stratum::{JobNotify, StratumRequest, encode_line};
 use bbc_pool_protocol::{decode_mainnet, nonce};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// How long one TCP connect attempt may block before Stop is checked again.
+///
+/// `TcpStream::connect` (and a long `connect_timeout`) cannot be interrupted. On Windows the
+/// default SYN timeout is long enough that Stop appears to do nothing. Short attempts keep
+/// the worst wait under a second.
+const CONNECT_ATTEMPT: Duration = Duration::from_millis(500);
+/// Read timeout while waiting for the next Stratum line. Stop also shuts the socket down so
+/// a blocked read returns immediately; the timeout is the backup if shutdown races.
+const READ_SLICE: Duration = Duration::from_millis(200);
 /// Default public pool endpoint.
 pub const DEFAULT_POOL: &str = "pool.blazarforce.net:3333";
 /// Default inner-loop nonce batch (CPU).
@@ -25,6 +35,15 @@ pub const DEFAULT_BATCH: u64 = 32;
 /// OpenCL kernel records at most 4 hits per launch; the pool's vardiff raises difficulty
 /// until hits are rare enough that every one is kept and re-verified.
 pub const GPU_STEP: u64 = 1 << 20;
+/// GPU hashes between Stop, `mining.set_difficulty`, and new-job checks.
+///
+/// `bbc-miner-gpu` sizes each launch to about 100 ms, but that loop cannot see a new
+/// share target. The worker returns here so a difficulty raise or a new job drops the
+/// rest of the old batch instead of submitting it.
+pub const GPU_CHECK_CHUNK: u64 = 1 << 15;
+/// Shares written per Stratum turn. The next turn reads `mining.set_difficulty` before
+/// any further submit, so a diff-1 OpenCL burst cannot flood the pool.
+const SUBMIT_BATCH: usize = 4;
 /// Maximum CPU threads the engine accepts.
 pub const MAX_THREADS: usize = 256;
 /// Maximum worker-name length.
@@ -93,33 +112,171 @@ impl MinerConfig {
     }
 }
 
-/// Cooperative stop flag shared with the UI.
-#[derive(Clone, Debug, Default)]
+struct ControlInner {
+    /// Set for a user stop and for a fatal worker unwind.
+    stop: AtomicBool,
+    /// Set only when the user (or the UI) asked to stop.
+    user_stop: AtomicBool,
+    parker: Mutex<()>,
+    wake: Condvar,
+    /// Clone of the live stratum socket. `shutdown` on it unblocks a read on the original,
+    /// which is what Windows can do for a thread. There is no child process to kill.
+    stream: Mutex<Option<TcpStream>>,
+}
+
+/// Cooperative stop shared with the UI.
+///
+/// The miner runs in-process. Stop sets a flag, wakes backoff sleeps, and shuts down the
+/// stratum TCP socket so a blocked `read` returns. That works on Windows, where
+/// `SIGTERM` / `Ctrl-C` / process-tree kill do not reach a thread blocked in Winsock.
+#[derive(Clone)]
 pub struct SessionControl {
-    stop: Arc<AtomicBool>,
+    inner: Arc<ControlInner>,
+}
+
+impl Default for SessionControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SessionControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionControl")
+            .field("stopped", &self.stopped())
+            .field("user_stopped", &self.user_stopped())
+            .finish()
+    }
 }
 
 impl SessionControl {
     /// New running session.
     pub fn new() -> Self {
         Self {
-            stop: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(ControlInner {
+                stop: AtomicBool::new(false),
+                user_stop: AtomicBool::new(false),
+                parker: Mutex::new(()),
+                wake: Condvar::new(),
+                stream: Mutex::new(None),
+            }),
         }
     }
 
-    /// Request a clean stop.
+    /// Request a clean stop and wake every blocked wait.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.inner.user_stop.store(true, Ordering::SeqCst);
+        self.unwind();
     }
 
-    /// Whether stop was requested.
+    /// Whether stop was requested (user or fatal unwind).
     pub fn stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.inner.stop.load(Ordering::SeqCst)
     }
 
-    /// Shared flag.
-    pub fn flag(&self) -> Arc<AtomicBool> {
-        self.stop.clone()
+    /// Whether the user asked to stop.
+    pub fn user_stopped(&self) -> bool {
+        self.inner.user_stop.load(Ordering::SeqCst)
+    }
+
+    /// Flag the search loops poll between nonce chunks.
+    pub fn stop_flag(&self) -> &AtomicBool {
+        &self.inner.stop
+    }
+
+    /// Unblock workers after a fatal error without marking the stop as a user stop.
+    fn unwind(&self) {
+        self.inner.stop.store(true, Ordering::SeqCst);
+        let guard = self
+            .inner
+            .parker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.inner.wake.notify_all();
+        drop(guard);
+        self.shutdown_stream();
+    }
+
+    /// Sleep until `dur` elapses or stop is requested. Returns `true` when stopped.
+    pub fn wait_for_stop(&self, dur: Duration) -> bool {
+        let deadline = Instant::now() + dur;
+        let mut guard = self
+            .inner
+            .parker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.inner.stop.load(Ordering::SeqCst) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .inner
+                .wake
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+    }
+
+    /// Remember a clone of `stream` so [`Self::stop`] can shut it down.
+    fn attach_stream(&self, stream: &TcpStream) -> Result<(), String> {
+        let cloned = stream.try_clone().map_err(|e| format!("socket: {e}"))?;
+        if self.stopped() {
+            let _ = cloned.shutdown(Shutdown::Both);
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err("stopped".into());
+        }
+        {
+            let mut slot = self
+                .inner
+                .stream
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = Some(cloned);
+        }
+        if self.stopped() {
+            self.shutdown_stream();
+            return Err("stopped".into());
+        }
+        Ok(())
+    }
+
+    fn detach_stream(&self) {
+        let mut slot = self
+            .inner
+            .stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = None;
+    }
+
+    /// Clear a disconnect unwind so the UI can wait out a backoff on this same control.
+    ///
+    /// A user stop that arrives while this runs is left in place.
+    fn disarm(&self) {
+        let _guard = self
+            .inner
+            .parker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.inner.user_stop.load(Ordering::SeqCst) {
+            self.inner.stop.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn shutdown_stream(&self) {
+        let slot = self
+            .inner
+            .stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(stream) = slot.as_ref() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -213,8 +370,8 @@ pub fn sanitize_worker(name: &str) -> Result<String, String> {
     Ok(n.to_string())
 }
 
-/// `host:port` with a non-empty host and a numeric port.
-pub fn validate_pool_addr(pool: &str) -> Result<(), String> {
+/// `host` and port from `host:port` (IPv6 in brackets is allowed).
+fn pool_endpoint(pool: &str) -> Result<(String, u16), String> {
     let p = pool.trim();
     if p.is_empty() || p.len() > 256 || p.contains('/') || p.contains(' ') {
         return Err("pool must be host:port".into());
@@ -226,10 +383,12 @@ pub fn validate_pool_addr(pool: &str) -> Result<(), String> {
         let port = rest
             .strip_prefix(':')
             .ok_or_else(|| "pool must include a port".to_string())?;
-        (h, port)
+        (h.to_string(), port)
     } else {
-        p.rsplit_once(':')
-            .ok_or_else(|| "pool must be host:port".to_string())?
+        let (h, port) = p
+            .rsplit_once(':')
+            .ok_or_else(|| "pool must be host:port".to_string())?;
+        (h.to_string(), port)
     };
     if host.is_empty() {
         return Err("pool host is empty".into());
@@ -240,7 +399,12 @@ pub fn validate_pool_addr(pool: &str) -> Result<(), String> {
     if port == 0 {
         return Err("pool port must be at least 1".into());
     }
-    Ok(())
+    Ok((host, port))
+}
+
+/// `host:port` with a non-empty host and a numeric port.
+pub fn validate_pool_addr(pool: &str) -> Result<(), String> {
+    pool_endpoint(pool).map(|_| ())
 }
 
 fn now_secs() -> u64 {
@@ -336,6 +500,9 @@ impl Telemetry {
         self.with(|l| {
             l.snap.state = state.into();
             l.snap.status = clean_text(status, MAX_TEXT);
+            if state != "mining" {
+                l.snap.hashrate = 0.0;
+            }
         });
     }
 
@@ -344,18 +511,61 @@ impl Telemetry {
             l.snap.state = "error".into();
             l.snap.status = clean_text(msg, MAX_TEXT);
             l.snap.last_error = Some(clean_text(msg, MAX_TEXT));
+            l.snap.hashrate = 0.0;
             l.log("error", "status", msg);
+        });
+    }
+
+    /// UI asked to stop. Does not overwrite a terminal state.
+    pub fn begin_stopping(&self) {
+        self.with(|l| match l.snap.state.as_str() {
+            "idle" | "error" => {}
+            _ => {
+                l.snap.state = "stopping".into();
+                l.snap.status = "Stopping…".into();
+                l.snap.hashrate = 0.0;
+                l.log("info", "status", "Stopping…");
+            }
+        });
+    }
+
+    /// Unexpected disconnect. The UI retries with backoff; Stop wakes that wait.
+    pub fn note_retry(&self, reason: &str) {
+        let msg = format!("Disconnected: {reason}. Reconnecting…");
+        self.set_state("connecting", "Reconnecting to the pool…");
+        self.log("warn", "status", &msg);
+    }
+
+    /// Session has left the mining loop.
+    pub fn mark_idle(&self) {
+        self.with(|l| {
+            if l.snap.state == "idle" {
+                return;
+            }
+            l.snap.state = "idle".into();
+            l.snap.status = "Idle".into();
+            l.snap.hashrate = 0.0;
+            l.log("info", "status", "Mining stopped.");
         });
     }
 }
 
-/// Run one mining session until `control` is stopped or the pool disconnects.
+/// Run one mining session until the user stops it or a fatal error occurs.
+///
+/// A dropped connection is returned to the caller, which retries. Stop shuts the socket
+/// down so a blocked read returns at once.
+/// Workers re-read the share target and the current job between chunks. Hits from a previous
+/// job, or hits that miss the difficulty now in effect, are not submitted.
 pub fn run_session(
     cfg: MinerConfig,
     control: SessionControl,
     telemetry: Telemetry,
 ) -> Result<(), String> {
-    cfg.validate()?;
+    if let Err(e) = cfg.validate() {
+        telemetry.set_error(&e);
+        control.unwind();
+        return Err(e);
+    }
     telemetry.set_state("connecting", "Connecting to the pool…");
     telemetry.log(
         "info",
@@ -386,50 +596,151 @@ pub fn run_session(
             }
             Err(e) => {
                 telemetry.set_error(&e);
+                control.unwind();
                 return Err(e);
             }
         }
     };
 
-    let stream = TcpStream::connect(&cfg.pool).map_err(|e| format!("connect pool: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
-
-    let result = if cfg.tls {
-        run_tls(cfg, control.clone(), telemetry.clone(), stream, gpu)
+    let fatal = Arc::new(Mutex::new(None));
+    let state = Arc::new(Mutex::new(JobState::new()));
+    let hashes = Arc::new(AtomicU64::new(0));
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let started = Instant::now();
+    let mut workers = Vec::new();
+    if let Some(gpu) = gpu {
+        let state = state.clone();
+        let hashes = hashes.clone();
+        let found = found.clone();
+        let control = control.clone();
+        let fatal = fatal.clone();
+        workers.push(std::thread::spawn(move || {
+            worker_loop(
+                gpu, 0, 1, GPU_STEP, state, hashes, found, control, true, fatal,
+            );
+        }));
     } else {
-        run_io(cfg, control.clone(), telemetry.clone(), stream, gpu)
-    };
-    if let Err(e) = &result {
-        if !control.stopped() {
-            telemetry.set_error(e);
+        let cpu = match CpuBackend::new() {
+            Ok(cpu) => cpu,
+            Err(e) => {
+                telemetry.set_error(&e);
+                control.unwind();
+                return Err(e);
+            }
+        };
+        let threads = cfg.threads.max(1);
+        for index in 0..threads {
+            let cpu = cpu.clone();
+            let state = state.clone();
+            let hashes = hashes.clone();
+            let found = found.clone();
+            let control = control.clone();
+            let fatal = fatal.clone();
+            let batch = cfg.batch;
+            workers.push(std::thread::spawn(move || {
+                worker_loop(
+                    Box::new(cpu),
+                    index,
+                    threads,
+                    batch,
+                    state,
+                    hashes,
+                    found,
+                    control,
+                    false,
+                    fatal,
+                );
+            }));
         }
-    } else {
-        telemetry.set_state("stopped", "Mining stopped.");
-        telemetry.log("info", "status", "Mining stopped.");
     }
-    result
+
+    let shared = Shared {
+        state,
+        hashes,
+        found,
+        fatal,
+        started,
+    };
+    let outcome = (|| {
+        if control.user_stopped() {
+            return Ok(());
+        }
+        if let Some(e) = take_fatal(&shared.fatal) {
+            return if control.user_stopped() {
+                Ok(())
+            } else {
+                Err(e)
+            };
+        }
+        telemetry.set_state("connecting", "Connecting to the pool…");
+        let stream = match connect_pool(&cfg.pool, &control) {
+            Ok(stream) => stream,
+            Err(e) if io_stopped(&control, &e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = prepare_stream(&stream, &control) {
+            if io_stopped(&control, &e) {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let exit = if cfg.tls {
+            run_tls_tcp(&cfg, &control, &telemetry, stream, &shared)
+        } else {
+            run_connected(&cfg, &control, &telemetry, stream, &shared)
+        };
+        control.detach_stream();
+        match exit {
+            SessionExit::Stopped => Ok(()),
+            SessionExit::Fatal(e) => {
+                telemetry.set_error(&e);
+                Err(e)
+            }
+            SessionExit::Retry(msg) => {
+                clear_work(&shared.state, &shared.found);
+                Err(msg)
+            }
+        }
+    })();
+
+    control.unwind();
+    join_workers(workers);
+    if control.user_stopped() {
+        telemetry.mark_idle();
+        Ok(())
+    } else {
+        control.disarm();
+        finish_outcome(outcome, &telemetry, &shared.fatal)
+    }
 }
 
-fn run_tls(
-    cfg: MinerConfig,
-    control: SessionControl,
-    telemetry: Telemetry,
-    stream: TcpStream,
-    gpu: Option<Box<dyn MineBackend>>,
+fn finish_outcome(
+    outcome: Result<(), String>,
+    telemetry: &Telemetry,
+    fatal: &Mutex<Option<String>>,
 ) -> Result<(), String> {
-    let tls_cfg = client_config(cfg.tls_ca.as_deref())?;
-    let host = pool_host(&cfg.pool);
-    let name = rustls::pki_types::ServerName::try_from(host)
-        .map_err(|e| format!("tls name: {e}"))?
-        .to_owned();
-    let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
-    let tls = rustls::StreamOwned::new(conn, stream);
-    run_io(cfg, control, telemetry, tls, gpu)
+    if let Err(e) = outcome {
+        // Retryable disconnects stay out of `error` so the UI can reconnect.
+        // Fatal paths already called `set_error`.
+        Err(e)
+    } else if let Some(e) = take_fatal(fatal) {
+        telemetry.set_error(&e);
+        Err(e)
+    } else {
+        telemetry.mark_idle();
+        Ok(())
+    }
+}
+
+enum SessionExit {
+    Stopped,
+    Retry(String),
+    Fatal(String),
+}
+
+struct Hit {
+    job: JobNotify,
+    cand: Candidate,
 }
 
 struct JobState {
@@ -440,182 +751,274 @@ struct JobState {
     stale: u64,
     next_id: u64,
     pending: Vec<u64>,
+    submitted: HashSet<(String, u64)>,
 }
 
-fn run_io<S: Read + Write>(
-    cfg: MinerConfig,
-    control: SessionControl,
-    telemetry: Telemetry,
+impl JobState {
+    fn new() -> Self {
+        Self {
+            difficulty: 1,
+            job: None,
+            accepted: 0,
+            rejected: 0,
+            stale: 0,
+            next_id: 3,
+            pending: Vec::new(),
+            submitted: HashSet::new(),
+        }
+    }
+}
+
+struct Shared {
+    state: Arc<Mutex<JobState>>,
+    hashes: Arc<AtomicU64>,
+    found: Arc<Mutex<Vec<Hit>>>,
+    fatal: Arc<Mutex<Option<String>>>,
+    started: Instant,
+}
+
+fn take_fatal(fatal: &Mutex<Option<String>>) -> Option<String> {
+    fatal.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn io_stopped(control: &SessionControl, err: &str) -> bool {
+    control.user_stopped() || err == "stopped" || control.stopped()
+}
+
+fn connect_pool(pool: &str, control: &SessionControl) -> Result<TcpStream, String> {
+    if control.stopped() {
+        return Err("stopped".into());
+    }
+    let (host, port) = pool_endpoint(pool)?;
+    let addrs = lookup_addrs(&host, port, control)?;
+    if control.stopped() {
+        return Err("stopped".into());
+    }
+    let mut last = "connect failed".to_string();
+    for addr in &addrs {
+        if control.stopped() {
+            return Err("stopped".into());
+        }
+        match TcpStream::connect_timeout(addr, CONNECT_ATTEMPT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                if control.stopped() {
+                    return Err("stopped".into());
+                }
+                last = e.to_string();
+            }
+        }
+    }
+    Err(format!("connect pool: {last}"))
+}
+
+fn lookup_addrs(
+    host: &str,
+    port: u16,
+    control: &SessionControl,
+) -> Result<Vec<SocketAddr>, String> {
+    let host = host.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("bbc-pool-dns".into())
+        .spawn(move || {
+            let res = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| e.to_string())?;
+    loop {
+        if control.stopped() {
+            return Err("stopped".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(v)) if v.is_empty() => return Err("pool host did not resolve".into()),
+            Ok(Ok(v)) => return Ok(v),
+            Ok(Err(e)) => return Err(format!("dns: {e}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("dns lookup failed".into());
+            }
+        }
+    }
+}
+
+fn prepare_stream(stream: &TcpStream, control: &SessionControl) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(READ_SLICE))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    control.attach_stream(stream)
+}
+
+fn clear_work(state: &Mutex<JobState>, found: &Mutex<Vec<Hit>>) {
+    {
+        let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.job = None;
+        g.pending.clear();
+        g.submitted.clear();
+    }
+    found.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+fn run_tls_tcp(
+    cfg: &MinerConfig,
+    control: &SessionControl,
+    telemetry: &Telemetry,
+    stream: TcpStream,
+    shared: &Shared,
+) -> SessionExit {
+    let tls_cfg = match client_config(cfg.tls_ca.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(e) => return SessionExit::Fatal(e),
+    };
+    let host = pool_host(&cfg.pool);
+    let name = match rustls::pki_types::ServerName::try_from(host) {
+        Ok(name) => name.to_owned(),
+        Err(e) => return SessionExit::Fatal(format!("tls name: {e}")),
+    };
+    let conn = match rustls::ClientConnection::new(tls_cfg, name) {
+        Ok(conn) => conn,
+        Err(e) => return SessionExit::Fatal(e.to_string()),
+    };
+    let tls = rustls::StreamOwned::new(conn, stream);
+    run_connected(cfg, control, telemetry, tls, shared)
+}
+
+fn run_connected<S: Read + Write>(
+    cfg: &MinerConfig,
+    control: &SessionControl,
+    telemetry: &Telemetry,
     stream: S,
-    gpu: Option<Box<dyn MineBackend>>,
-) -> Result<(), String> {
+    shared: &Shared,
+) -> SessionExit {
     let mut writer = stream;
     let user = format!("{}.{}", cfg.address, cfg.worker);
-    write_req(
+    if let Err(e) = write_req(
         &mut writer,
         1,
         "mining.subscribe",
         vec![json!("bbc-pool-miner/0.1")],
-    )?;
+    ) {
+        return io_to_exit(control, &shared.fatal, e);
+    }
     let mut reader_buf = Vec::new();
-    let _ = read_line(&mut writer, &mut reader_buf, &control)?;
-    write_req(
+    if let Err(e) = read_line(&mut writer, &mut reader_buf, control) {
+        return io_to_exit(control, &shared.fatal, e);
+    }
+    if let Err(e) = write_req(
         &mut writer,
         2,
         "mining.authorize",
         vec![json!(user.clone()), json!("x")],
-    )?;
-    let auth = read_line(&mut writer, &mut reader_buf, &control)?;
+    ) {
+        return io_to_exit(control, &shared.fatal, e);
+    }
+    let auth = match read_line(&mut writer, &mut reader_buf, control) {
+        Ok(line) => line,
+        Err(e) => return io_to_exit(control, &shared.fatal, e),
+    };
     if !authorize_ok(&auth) {
-        return Err("pool rejected authorization".into());
+        return SessionExit::Fatal("pool rejected authorization".into());
     }
     telemetry.set_state("mining", "Authorized. Waiting for a job…");
     telemetry.log("ok", "status", "Authorized with the pool.");
 
-    let cpu = if gpu.is_none() {
-        Some(CpuBackend::new()?)
-    } else {
-        None
-    };
-    let threads = if gpu.is_some() { 1 } else { cfg.threads.max(1) };
-
-    let state = Arc::new(Mutex::new(JobState {
-        difficulty: 1,
-        job: None,
-        accepted: 0,
-        rejected: 0,
-        stale: 0,
-        next_id: 3,
-        pending: Vec::new(),
-    }));
-    let hashes = Arc::new(AtomicU64::new(0));
-    let found: Arc<Mutex<Vec<(JobNotify, crate::backend::Candidate)>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let started = Instant::now();
-    let stop = control.flag();
-    let worker_fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    let mut workers = Vec::new();
-    if let Some(gpu) = gpu {
-        let state = state.clone();
-        let hashes = hashes.clone();
-        let found = found.clone();
-        let stop = stop.clone();
-        let fatal = worker_fatal.clone();
-        workers.push(std::thread::spawn(move || {
-            worker_loop(gpu, 0, 1, GPU_STEP, state, hashes, found, stop, true, fatal);
-        }));
-    } else if let Some(cpu) = cpu {
-        for t in 0..threads {
-            let cpu = cpu.clone();
-            let state = state.clone();
-            let hashes = hashes.clone();
-            let found = found.clone();
-            let stop = stop.clone();
-            let fatal = worker_fatal.clone();
-            let batch = cfg.batch;
-            workers.push(std::thread::spawn(move || {
-                worker_loop(
-                    Box::new(cpu),
-                    t,
-                    threads,
-                    batch,
-                    state,
-                    hashes,
-                    found,
-                    stop,
-                    false,
-                    fatal,
-                );
-            }));
-        }
-    }
-
     let mut last_hash_report = Instant::now();
     let mut last_hashes = 0u64;
     while !control.stopped() {
-        if let Some(e) = worker_fatal
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
-        {
-            telemetry.set_error(&e);
-            stop.store(true, Ordering::SeqCst);
-            join_workers(workers);
-            return Err(e);
-        }
-        match read_line_opt(&mut writer, &mut reader_buf) {
-            Ok(Some(line)) => {
-                handle_line(&line, &state, &telemetry)?;
+        if let Some(e) = take_fatal(&shared.fatal) {
+            if control.user_stopped() {
+                return SessionExit::Stopped;
             }
-            Ok(None) => {}
-            Err(e) if e.contains("timed out") || e.contains("WouldBlock") => {}
-            Err(e) => {
-                stop.store(true, Ordering::SeqCst);
-                join_workers(workers);
-                return Err(e);
+            return SessionExit::Fatal(e);
+        }
+        // Every line already buffered (set_difficulty, notify, submit results) is applied
+        // before the next mining.submit. One read per pass left diff-1 GPU hits queued
+        // while vardiff had already moved on.
+        loop {
+            match read_line_opt(&mut writer, &mut reader_buf) {
+                Ok(Some(line)) => {
+                    if let Err(e) = handle_line(&line, &shared.state, &shared.found, telemetry) {
+                        return io_to_exit(control, &shared.fatal, e);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return io_to_exit(control, &shared.fatal, e),
             }
         }
 
-        let submits: Vec<(JobNotify, crate::backend::Candidate)> = {
-            let mut q = found.lock().unwrap_or_else(|e| e.into_inner());
-            q.drain(..).collect()
-        };
-        for (job, cand) in submits {
+        let batch = submittable(&shared.state, &shared.found);
+        for hit in batch {
             if !nonce::contains(
                 nonce::NonceRange {
-                    prefix: nonce::prefix_of(job.nonce_start),
-                    start: job.nonce_start,
-                    count: job.nonce_count,
+                    prefix: nonce::prefix_of(hit.job.nonce_start),
+                    start: hit.job.nonce_start,
+                    count: hit.job.nonce_count,
                 },
-                cand.nonce,
+                hit.cand.nonce,
             ) {
                 continue;
             }
-            let mix = hex::encode(cand.mix.0);
+            let key = (hit.job.job_id.clone(), hit.cand.nonce);
             let id = {
-                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(current) = g.job.clone() else {
+                    continue;
+                };
+                if !admit_hit(&hit.job, hit.cand.value, &current, g.difficulty) {
+                    continue;
+                }
+                if !g.submitted.insert(key) {
+                    continue;
+                }
                 let id = g.next_id;
                 g.next_id = g.next_id.saturating_add(1);
                 g.pending.push(id);
                 id
             };
-            write_req(
+            let mix = hex::encode(hit.cand.mix.0);
+            if let Err(e) = write_req(
                 &mut writer,
                 id,
                 "mining.submit",
                 vec![
                     json!(user.clone()),
-                    json!(job.job_id),
-                    json!(cand.nonce.to_string()),
+                    json!(hit.job.job_id),
+                    json!(hit.cand.nonce.to_string()),
                     json!(mix),
                 ],
-            )?;
+            ) {
+                return io_to_exit(control, &shared.fatal, e);
+            }
             telemetry.log(
                 "info",
                 "share",
-                &format!("Submitted share nonce={}", cand.nonce),
+                &format!("Submitted share nonce={}", hit.cand.nonce),
             );
-            if let Some(net) = parse_target_hex(&job.target)
-                && hash_meets_target(cand.value, net)
+            if let Some(net) = parse_target_hex(&hit.job.target)
+                && hash_meets_target(hit.cand.value, net)
             {
                 telemetry.log(
                     "ok",
                     "share",
-                    &format!("Found a network-target candidate nonce={}", cand.nonce),
+                    &format!("Found a network-target candidate nonce={}", hit.cand.nonce),
                 );
             }
         }
 
         if last_hash_report.elapsed() >= Duration::from_secs(1) {
-            let total = hashes.load(Ordering::Relaxed);
+            let total = shared.hashes.load(Ordering::Relaxed);
             let delta = total.saturating_sub(last_hashes);
             last_hashes = total;
             let secs = last_hash_report.elapsed().as_secs_f64().max(0.001);
             last_hash_report = Instant::now();
             let rate = delta as f64 / secs;
             let (diff, job, acc, rej, stale) = {
-                let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                let g = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 (g.difficulty, g.job.clone(), g.accepted, g.rejected, g.stale)
             };
             telemetry.with(|l| {
@@ -624,7 +1027,7 @@ fn run_io<S: Read + Write>(
                 l.snap.accepted = acc;
                 l.snap.rejected = rej;
                 l.snap.stale = stale;
-                l.snap.uptime_secs = started.elapsed().as_secs();
+                l.snap.uptime_secs = shared.started.elapsed().as_secs();
                 if let Some(j) = job {
                     l.snap.height = Some(j.height);
                     l.snap.job_id = Some(j.job_id);
@@ -634,18 +1037,62 @@ fn run_io<S: Read + Write>(
             });
         }
     }
-
-    stop.store(true, Ordering::SeqCst);
-    join_workers(workers);
-    if let Some(e) = worker_fatal
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone()
+    if let Some(e) = take_fatal(&shared.fatal)
+        && !control.user_stopped()
     {
-        telemetry.set_error(&e);
-        return Err(e);
+        return SessionExit::Fatal(e);
     }
-    Ok(())
+    SessionExit::Stopped
+}
+
+fn io_to_exit(control: &SessionControl, fatal: &Mutex<Option<String>>, err: String) -> SessionExit {
+    if control.user_stopped() || err == "stopped" {
+        return SessionExit::Stopped;
+    }
+    if let Some(e) = take_fatal(fatal) {
+        return SessionExit::Fatal(e);
+    }
+    if control.stopped() {
+        return SessionExit::Stopped;
+    }
+    SessionExit::Retry(err)
+}
+
+/// Easier of the share target and the network target. The device searches this bound.
+fn search_target(difficulty: u64, net: bbc_types::U256) -> bbc_types::U256 {
+    let share = share_target(difficulty.max(1)).0;
+    if share > net { share } else { net }
+}
+
+/// Keep a hit only when it still belongs to the current job and meets the live target.
+fn admit_hit(
+    hit_job: &JobNotify,
+    value: bbc_types::U256,
+    current: &JobNotify,
+    difficulty: u64,
+) -> bool {
+    if hit_job.job_id != current.job_id {
+        return false;
+    }
+    let Some(net) = parse_target_hex(&current.target) else {
+        return false;
+    };
+    value <= search_target(difficulty, net)
+}
+
+fn submittable(state: &Mutex<JobState>, found: &Mutex<Vec<Hit>>) -> Vec<Hit> {
+    let (job, difficulty) = {
+        let g = state.lock().unwrap_or_else(PoisonError::into_inner);
+        (g.job.clone(), g.difficulty)
+    };
+    let Some(current) = job else {
+        found.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        return Vec::new();
+    };
+    let mut q = found.lock().unwrap_or_else(PoisonError::into_inner);
+    q.retain(|hit| admit_hit(&hit.job, hit.cand.value, &current, difficulty));
+    let n = SUBMIT_BATCH.min(q.len());
+    q.drain(..n).collect()
 }
 
 fn join_workers(workers: Vec<std::thread::JoinHandle<()>>) {
@@ -662,39 +1109,47 @@ fn worker_loop(
     batch: u64,
     state: Arc<Mutex<JobState>>,
     hashes: Arc<AtomicU64>,
-    found: Arc<Mutex<Vec<(JobNotify, crate::backend::Candidate)>>>,
-    stop: Arc<AtomicBool>,
+    found: Arc<Mutex<Vec<Hit>>>,
+    control: SessionControl,
     fatal_on_error: bool,
     fatal: Arc<Mutex<Option<String>>>,
 ) {
     let mut cursor = 0u64;
     let mut last_job = String::new();
-    while !stop.load(Ordering::Relaxed) {
+    while !control.stopped() {
         let (job, difficulty) = {
-            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+            let g = state.lock().unwrap_or_else(PoisonError::into_inner);
             (g.job.clone(), g.difficulty)
         };
         let Some(j) = job else {
-            std::thread::sleep(Duration::from_millis(20));
+            if control.wait_for_stop(Duration::from_millis(20)) {
+                break;
+            }
             continue;
         };
         if j.job_id != last_job {
             last_job = j.job_id.clone();
             cursor = 0;
+            found.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
         let Ok(pre) = parse_hash(&j.pow_preimage) else {
-            std::thread::sleep(Duration::from_millis(50));
+            if control.wait_for_stop(Duration::from_millis(50)) {
+                break;
+            }
             continue;
         };
         let Some(net) = parse_target_hex(&j.target) else {
-            std::thread::sleep(Duration::from_millis(50));
+            if control.wait_for_stop(Duration::from_millis(50)) {
+                break;
+            }
             continue;
         };
-        let share = share_target(difficulty).0;
-        let target = if share > net { share } else { net };
+        let target = search_target(difficulty, net);
         let slice = thread_slice(j.nonce_start, j.nonce_count, index, threads);
         if slice.1 == 0 {
-            std::thread::sleep(Duration::from_millis(20));
+            if control.wait_for_stop(Duration::from_millis(20)) {
+                break;
+            }
             continue;
         }
         if cursor < slice.0 || cursor >= slice.0.saturating_add(slice.1) {
@@ -702,27 +1157,67 @@ fn worker_loop(
         }
         let remain = slice.0.saturating_add(slice.1).saturating_sub(cursor);
         let n = batch.min(remain).max(1);
-        match backend.search(&pre, j.height, cursor, n, target) {
-            Ok(cands) => {
-                hashes.fetch_add(n, Ordering::Relaxed);
-                cursor = cursor.wrapping_add(n);
-                if !cands.is_empty() {
-                    let mut q = found.lock().unwrap_or_else(|e| e.into_inner());
-                    for c in cands {
-                        q.push((j.clone(), c));
-                    }
-                }
+        let mut left = n;
+        let mut at = cursor;
+        while left > 0 && !control.stopped() {
+            let (job_now, diff_now) = {
+                let g = state.lock().unwrap_or_else(PoisonError::into_inner);
+                (g.job.clone(), g.difficulty)
+            };
+            if job_now.as_ref().map(|cur| cur.job_id.as_str()) != Some(j.job_id.as_str())
+                || diff_now != difficulty
+            {
+                break;
             }
-            Err(e) => {
-                if fatal_on_error {
-                    let mut slot = fatal.lock().unwrap_or_else(|err| err.into_inner());
-                    if slot.is_none() {
-                        *slot = Some(e);
+            let step = if fatal_on_error {
+                GPU_CHECK_CHUNK.min(left)
+            } else {
+                left
+            };
+            match backend.search(&pre, j.height, at, step, target, control.stop_flag()) {
+                Ok(cands) => {
+                    hashes.fetch_add(step, Ordering::Relaxed);
+                    at = at.wrapping_add(step);
+                    left = left.saturating_sub(step);
+                    cursor = at;
+                    let (job_after, diff_after) = {
+                        let g = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        (g.job.clone(), g.difficulty)
+                    };
+                    let Some(current) = job_after else {
+                        continue;
+                    };
+                    if current.job_id != j.job_id {
+                        continue;
                     }
-                    stop.store(true, Ordering::SeqCst);
-                    return;
+                    let fresh: Vec<Candidate> = cands
+                        .into_iter()
+                        .filter(|c| admit_hit(&j, c.value, &current, diff_after))
+                        .collect();
+                    if !fresh.is_empty() {
+                        let mut q = found.lock().unwrap_or_else(PoisonError::into_inner);
+                        for cand in fresh {
+                            q.push(Hit {
+                                job: j.clone(),
+                                cand,
+                            });
+                        }
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                Err(e) => {
+                    if fatal_on_error {
+                        let mut slot = fatal.lock().unwrap_or_else(PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        control.unwind();
+                        return;
+                    }
+                    if control.wait_for_stop(Duration::from_millis(50)) {
+                        return;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -748,6 +1243,7 @@ fn authorize_ok(line: &str) -> bool {
 fn handle_line(
     line: &str,
     state: &Arc<Mutex<JobState>>,
+    found: &Arc<Mutex<Vec<Hit>>>,
     telemetry: &Telemetry,
 ) -> Result<(), String> {
     let v: Value = serde_json::from_str(line).map_err(|e| format!("stratum json: {e}"))?;
@@ -769,8 +1265,15 @@ fn handle_line(
                         l.snap.height = Some(n.height);
                         l.snap.job_id = Some(n.job_id.clone());
                     });
-                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let changed =
+                        g.job.as_ref().map(|j| j.job_id.as_str()) != Some(n.job_id.as_str());
                     g.job = Some(n);
+                    if changed {
+                        g.submitted.clear();
+                        drop(g);
+                        found.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                    }
                 }
             }
             "mining.set_difficulty" => {
@@ -782,7 +1285,7 @@ fn handle_line(
                     let d = d.max(1);
                     telemetry.with(|l| l.snap.difficulty = d);
                     telemetry.log("info", "job", &format!("Pool set difficulty {d}"));
-                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
                     g.difficulty = d;
                 }
             }
@@ -835,6 +1338,15 @@ fn write_req<W: Write>(w: &mut W, id: u64, method: &str, params: Vec<Value>) -> 
     w.flush().map_err(|e| e.to_string())
 }
 
+fn is_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
 fn read_line<S: Read>(
     s: &mut S,
     scratch: &mut Vec<u8>,
@@ -849,17 +1361,25 @@ fn read_line<S: Read>(
         }
         let mut tmp = [0u8; 1024];
         match s.read(&mut tmp) {
-            Ok(0) => return Err("pool closed the connection".into()),
+            Ok(0) => {
+                if control.stopped() {
+                    return Err("stopped".into());
+                }
+                return Err("pool closed the connection".into());
+            }
             Ok(n) => {
                 scratch.extend_from_slice(&tmp[..n]);
                 if scratch.len() > 1024 * 1024 {
                     return Err("stratum line too long".into());
                 }
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => {
+                if control.stopped() {
+                    return Err("stopped".into());
+                }
+                return Err(e.to_string());
+            }
         }
     }
 }
@@ -878,12 +1398,7 @@ fn read_line_opt<S: Read>(s: &mut S, scratch: &mut Vec<u8>) -> Result<Option<Str
             }
             Ok(take_line(scratch))
         }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::TimedOut
-                || e.kind() == std::io::ErrorKind::WouldBlock =>
-        {
-            Ok(None)
-        }
+        Err(e) if is_timeout(&e) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -934,5 +1449,385 @@ mod tests {
     fn clean_text_strips_controls() {
         assert_eq!(clean_text("a\nb\u{1b}c", 10), "a?b?c");
         assert_eq!(clean_text(&"x".repeat(20), 4).len(), 4);
+    }
+
+    fn payout() -> String {
+        encode_mainnet(&Address([0x42; 32]))
+    }
+
+    fn cfg_for(pool: &str) -> MinerConfig {
+        MinerConfig {
+            pool: pool.into(),
+            address: payout(),
+            worker: "rig1".into(),
+            backend: "cpu".into(),
+            threads: 1,
+            device: 0,
+            tls: false,
+            tls_ca: None,
+            batch: 1,
+        }
+    }
+
+    fn job(id: &str) -> JobNotify {
+        let net = bbc_pool_protocol::difficulty::target_hex(share_target(1 << 20).0);
+        JobNotify {
+            job_id: id.into(),
+            template: "aa".repeat(32),
+            pow_preimage: "bb".repeat(32),
+            height: 1,
+            target: net,
+            nonce_start: 0,
+            nonce_count: 1_000,
+            clean_jobs: true,
+        }
+    }
+
+    /// Hash that meets difficulty 1 and misses difficulty 2.
+    fn easy_only() -> bbc_types::U256 {
+        share_target(2)
+            .0
+            .saturating_add(bbc_types::U256::from(1u64))
+    }
+
+    #[test]
+    fn difficulty_raise_and_new_job_drop_stale_hits() {
+        let current = job("1");
+        let easy = easy_only();
+        assert!(easy <= search_target(1, parse_target_hex(&current.target).unwrap()));
+        assert!(easy > search_target(2, parse_target_hex(&current.target).unwrap()));
+        assert!(admit_hit(&current, easy, &current, 1));
+        assert!(
+            !admit_hit(&current, easy, &current, 2),
+            "a diff-1 hit must be dropped when the pool raises difficulty"
+        );
+        let next = job("2");
+        assert!(
+            !admit_hit(&current, easy, &next, 1),
+            "a hit from the previous job must be dropped"
+        );
+    }
+
+    struct GateBackend {
+        entered: Arc<AtomicBool>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        hits: Vec<Candidate>,
+        calls: u32,
+    }
+
+    impl MineBackend for GateBackend {
+        fn search(
+            &mut self,
+            _preimage: &bbc_crypto::Hash32,
+            _height: u64,
+            _start: u64,
+            _count: u64,
+            _target: bbc_types::U256,
+            stop: &AtomicBool,
+        ) -> Result<Vec<Candidate>, String> {
+            self.calls = self.calls.saturating_add(1);
+            // Only the search that is already in flight overlaps the change.
+            // A later search is new work and must not replay that hit.
+            if self.calls > 1 {
+                return Ok(Vec::new());
+            }
+            self.entered.store(true, Ordering::SeqCst);
+            let (lock, cv) = &*self.release;
+            let mut guard = lock.lock().unwrap();
+            while !*guard && !stop.load(Ordering::SeqCst) {
+                let (next, _) = cv.wait_timeout(guard, Duration::from_millis(20)).unwrap();
+                guard = next;
+            }
+            Ok(self.hits.clone())
+        }
+
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+    }
+
+    fn wait_flag(flag: &AtomicBool) {
+        let start = Instant::now();
+        while !flag.load(Ordering::SeqCst) {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "worker never entered search"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn run_gate(mutate: impl FnOnce(&Mutex<JobState>) + Send + 'static) {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let easy = easy_only();
+        let backend = GateBackend {
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: 0,
+            hits: vec![Candidate {
+                nonce: 7,
+                mix: bbc_crypto::Hash32([0; 32]),
+                value: easy,
+            }],
+        };
+        let state = Arc::new(Mutex::new(JobState {
+            job: Some(job("1")),
+            ..JobState::new()
+        }));
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let control = SessionControl::new();
+        let state_worker = state.clone();
+        let found_worker = found.clone();
+        let control_worker = control.clone();
+        let worker = std::thread::spawn(move || {
+            worker_loop(
+                Box::new(backend),
+                0,
+                1,
+                1,
+                state_worker,
+                Arc::new(AtomicU64::new(0)),
+                found_worker,
+                control_worker,
+                false,
+                Arc::new(Mutex::new(None)),
+            );
+        });
+        wait_flag(&entered);
+        mutate(&state);
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        control.stop();
+        worker.join().unwrap();
+        let queued = found.lock().unwrap();
+        assert!(
+            queued.is_empty(),
+            "stale or low-difficulty hit was queued: {}",
+            queued.len()
+        );
+    }
+
+    #[test]
+    fn worker_drops_inflight_hit_when_difficulty_rises() {
+        run_gate(|state| {
+            state.lock().unwrap().difficulty = 1_000_000;
+        });
+    }
+
+    #[test]
+    fn worker_drops_inflight_hit_when_job_changes() {
+        run_gate(|state| {
+            let mut g = state.lock().unwrap();
+            g.job = Some(job("2"));
+            g.submitted.clear();
+        });
+    }
+
+    #[test]
+    fn stop_wakes_backoff_wait_immediately() {
+        let control = SessionControl::new();
+        let waiter = control.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let handle = std::thread::spawn(move || {
+            flag.store(true, Ordering::SeqCst);
+            waiter.wait_for_stop(Duration::from_secs(30))
+        });
+        wait_flag(&started);
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = Instant::now();
+        control.stop();
+        assert!(handle.join().unwrap());
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "backoff wait took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    fn silent_pool(listener: std::net::TcpListener, done: &AtomicBool) {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            if done.load(Ordering::SeqCst) || Instant::now() > deadline {
+                return;
+            }
+            match listener.accept() {
+                Ok((sock, _)) => break sock,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(b"{}\n");
+        let _ = stream.flush();
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(b"{\"id\":2,\"result\":true,\"error\":null}\n");
+        let _ = stream.flush();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done.load(Ordering::SeqCst) && Instant::now() < end {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn stop_unblocks_stratum_read_and_returns_to_idle() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = done.clone();
+        let server = std::thread::spawn(move || silent_pool(listener, &done_srv));
+        let cfg = cfg_for(&addr.to_string());
+        let control = SessionControl::new();
+        let tel = Telemetry::new(&cfg);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c2 = control.clone();
+        let t2 = tel.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_session(cfg, c2, t2));
+        });
+        let start = Instant::now();
+        loop {
+            let snap = tel.snapshot();
+            if snap.state == "mining" || start.elapsed() > Duration::from_secs(3) {
+                assert_eq!(snap.state, "mining", "{}", snap.status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        control.stop();
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop did not unblock the stratum read");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(tel.snapshot().state, "idle");
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn refused_connect_returns_so_the_caller_can_back_off() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let cfg = cfg_for(&addr.to_string());
+        let control = SessionControl::new();
+        let tel = Telemetry::new(&cfg);
+        let t0 = Instant::now();
+        let err = run_session(cfg, control, tel.clone()).unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "connect failure slept {:?}",
+            t0.elapsed()
+        );
+        assert!(!err.is_empty());
+        assert_ne!(tel.snapshot().state, "error");
+    }
+
+    #[test]
+    fn difficulty_message_drops_queued_hits_before_submit() {
+        let cfg = cfg_for("127.0.0.1:1");
+        let tel = Telemetry::new(&cfg);
+        let state = Arc::new(Mutex::new(JobState {
+            job: Some(job("1")),
+            ..JobState::new()
+        }));
+        let found = Arc::new(Mutex::new(vec![Hit {
+            job: job("1"),
+            cand: Candidate {
+                nonce: 7,
+                mix: bbc_crypto::Hash32([0; 32]),
+                value: easy_only(),
+            },
+        }]));
+        // Both lines are already in the socket buffer. They must be applied before submit.
+        handle_line(
+            r#"{"id":null,"method":"mining.set_difficulty","params":[16]}"#,
+            &state,
+            &found,
+            &tel,
+        )
+        .unwrap();
+        let kept = submittable(&state, &found);
+        assert!(
+            kept.is_empty(),
+            "diff-1 hit survived a difficulty raise to {}",
+            state.lock().unwrap().difficulty
+        );
+        found.lock().unwrap().push(Hit {
+            job: job("1"),
+            cand: Candidate {
+                nonce: 8,
+                mix: bbc_crypto::Hash32([1; 32]),
+                value: easy_only(),
+            },
+        });
+        let new_job = job("2");
+        let params = serde_json::to_string(&new_job.to_params()).unwrap();
+        let line = format!(r#"{{"id":null,"method":"mining.notify","params":{params}}}"#);
+        handle_line(&line, &state, &found, &tel).unwrap();
+        assert!(found.lock().unwrap().is_empty(), "stale job hit was kept");
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .job
+                .as_ref()
+                .map(|j| j.job_id.as_str()),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn stop_interrupts_blocked_tcp_connect() {
+        let cfg = cfg_for("192.0.2.1:81");
+        let control = SessionControl::new();
+        let tel = Telemetry::new(&cfg);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c2 = control.clone();
+        let t2 = tel.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_session(cfg, c2, t2));
+        });
+        let start = Instant::now();
+        loop {
+            let snap = tel.snapshot();
+            if snap.state == "connecting" || start.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        control.stop();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("stop did not interrupt connect")
+            .expect("connect was not interrupted");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "connect stop took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(tel.snapshot().state, "idle");
     }
 }

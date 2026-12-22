@@ -15,6 +15,7 @@ use bbc_types::U256;
 use bbc_types::params::ChainParams;
 use serde::Serialize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One candidate nonce that meets the share (or network) target.
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +38,7 @@ pub trait MineBackend: Send {
         start: u64,
         count: u64,
         target: U256,
+        stop: &AtomicBool,
     ) -> Result<Vec<Candidate>, String>;
 
     /// Backend label (`cpu`, `cuda`, `opencl`).
@@ -86,10 +88,14 @@ impl MineBackend for CpuBackend {
         start: u64,
         count: u64,
         target: U256,
+        stop: &AtomicBool,
     ) -> Result<Vec<Candidate>, String> {
         let mut out = Vec::new();
         let mut nonce = start;
         for _ in 0..count {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let r = self
                 .algo
                 .evaluate(preimage, height, nonce)
@@ -110,6 +116,12 @@ impl MineBackend for CpuBackend {
         "cpu"
     }
 }
+
+/// Nonces between Stop checks inside one GPU `search`.
+///
+/// The device library sizes launches to about 100 ms and cannot see the stop flag or a new
+/// share target. Returning here lets the worker drop a stale batch.
+const GPU_STOP_CHUNK: u64 = 1 << 15;
 
 /// OpenCL or CUDA device. Candidates are re-verified with the CPU ProgPoW implementation
 /// the pool uses, so a kernel bug cannot submit an invalid share.
@@ -142,28 +154,42 @@ impl MineBackend for LinkedGpu {
         start: u64,
         count: u64,
         target: U256,
+        stop: &AtomicBool,
     ) -> Result<Vec<Candidate>, String> {
-        if count == 0 {
+        if count == 0 || stop.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
         self.miner.prepare(&self.cfg, height).map_err(gpu_msg)?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
         let hi = host::target_hi64(&target.to_be_bytes::<32>());
-        let hits = self
-            .miner
-            .search(&preimage.0, start, count, hi)
-            .map_err(gpu_msg)?;
         let mut out = Vec::new();
-        for nonce in hits {
-            let r = self
-                .algo
-                .evaluate(preimage, height, nonce)
-                .map_err(|e| e.to_string())?;
-            if accept_share(start, count, nonce, r.value, target) {
-                out.push(Candidate {
-                    nonce,
-                    mix: r.mix_hash,
-                    value: r.value,
-                });
+        let mut cursor = start;
+        let mut left = count;
+        while left > 0 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let n = left.min(GPU_STOP_CHUNK);
+            let hits = self
+                .miner
+                .search(&preimage.0, cursor, n, hi)
+                .map_err(gpu_msg)?;
+            cursor = cursor.wrapping_add(n);
+            left = left.saturating_sub(n);
+            for nonce in hits {
+                let r = self
+                    .algo
+                    .evaluate(preimage, height, nonce)
+                    .map_err(|e| e.to_string())?;
+                if accept_share(start, count, nonce, r.value, target) {
+                    out.push(Candidate {
+                        nonce,
+                        mix: r.mix_hash,
+                        value: r.value,
+                    });
+                }
             }
         }
         Ok(out)
@@ -387,13 +413,27 @@ mod tests {
         let start = 7u64;
         let count = 2u64;
         let all = backend
-            .search(&preimage, 0, start, count, U256::MAX)
+            .search(
+                &preimage,
+                0,
+                start,
+                count,
+                U256::MAX,
+                &AtomicBool::new(false),
+            )
             .unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().all(|c| nonce_in_range(start, count, c.nonce)));
         let winner = all.iter().min_by_key(|c| c.value).unwrap();
         let hits = backend
-            .search(&preimage, 0, start, count, winner.value)
+            .search(
+                &preimage,
+                0,
+                start,
+                count,
+                winner.value,
+                &AtomicBool::new(false),
+            )
             .unwrap();
         assert!(!hits.is_empty());
         assert!(
@@ -405,7 +445,14 @@ mod tests {
                 .any(|c| c.nonce == winner.nonce && c.mix == winner.mix)
         );
         let outside = backend
-            .search(&preimage, 0, start + count, 1, U256::MAX)
+            .search(
+                &preimage,
+                0,
+                start + count,
+                1,
+                U256::MAX,
+                &AtomicBool::new(false),
+            )
             .unwrap();
         assert_eq!(outside.len(), 1);
         assert_eq!(outside[0].nonce, start + count);

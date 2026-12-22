@@ -72,7 +72,9 @@
   function render(st) {
     S = st;
     const s = st.settings, m = st.miner;
-    const running = m.state === 'mining' || m.state === 'connecting';
+    const active = m.state === 'mining' || m.state === 'connecting';
+    const stopping = m.state === 'stopping';
+    const running = active || stopping;
     $('ver').textContent = 'v' + st.version;
     $('netpill').textContent = 'beta mainnet';
 
@@ -83,15 +85,17 @@
     if (m.state === 'error' && m.last_error) setBanner(m.last_error, true);
     else setBanner('');
 
-    $('hashrate').textContent = running ? (m.hashrate > 0 ? fmtRate(m.hashrate) : 'Measuring…') : '0 H/s';
+    $('hashrate').textContent = active ? (m.hashrate > 0 ? fmtRate(m.hashrate) : 'Measuring…') : '0 H/s';
     const sd = $('statusdot');
     sd.className = 'dot ' + (m.state === 'mining' ? 'run' : (m.state === 'error' ? 'off' : ''));
-    $('statustext').textContent = m.status || (running ? 'Mining' : 'Idle');
-    if (running) { hist.push(m.hashrate || 0); if (hist.length > 90) hist.shift(); } else if (hist.length) { hist = []; }
+    $('statustext').textContent = stopping ? 'Stopping…' : (m.status || (active ? 'Mining' : 'Idle'));
+    if (active) { hist.push(m.hashrate || 0); if (hist.length > 90) hist.shift(); } else if (hist.length) { hist = []; }
     drawSpark();
 
     $('startbtn').classList.toggle('hidden', running);
     $('stopbtn').classList.toggle('hidden', !running);
+    $('stopbtn').disabled = busy || stopping;
+    $('stopbtn').textContent = stopping ? 'Stopping…' : 'Stop mining';
     const typed = ($('address').value || '').trim();
     const addrReady = liveAddrOk || (!typed && s.address_ok) || (typed === (s.address || '') && s.address_ok);
     $('startbtn').disabled = busy || !addrReady;
@@ -103,7 +107,7 @@
     $('s-diff').textContent = m.difficulty ? String(m.difficulty) : '–';
     $('s-height').textContent = m.height != null ? String(m.height) : '–';
     $('s-job').textContent = m.job_id ? ('job ' + m.job_id) : 'no job yet';
-    $('s-uptime').textContent = running ? fmtTime(m.uptime_secs || 0) : '–';
+    $('s-uptime').textContent = active ? fmtTime(m.uptime_secs || 0) : '–';
     $('connhint').textContent = m.status || 'Idle';
 
     if (document.activeElement !== $('pool')) $('pool').value = s.pool || DEFAULT_POOL;
@@ -242,7 +246,13 @@
     act(() => api('/api/settings', collectSettings()).then(() => api('/api/mine/start', {})).then(() => api('/api/state')), 'starthint');
   });
   $('stopbtn').addEventListener('click', () => {
-    act(() => api('/api/mine/stop', {}).then(() => api('/api/state')), 'starthint');
+    if (busy) return;
+    if (S && S.miner && S.miner.state !== 'idle' && S.miner.state !== 'stopping') {
+      S.miner.state = 'stopping';
+      S.miner.status = 'Stopping…';
+      render(S);
+    }
+    act(() => api('/api/mine/stop', {}), 'starthint');
   });
   $('applybtn').addEventListener('click', () => act(() => api('/api/settings', collectSettings()), 'seterr'));
   $('threads').addEventListener('input', () => {
