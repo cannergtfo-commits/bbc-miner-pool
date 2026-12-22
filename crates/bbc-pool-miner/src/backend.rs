@@ -50,6 +50,15 @@ pub trait MineBackend: Send {
     fn device_label(&self) -> String {
         self.name().to_string()
     }
+
+    /// Whether [`Self::search`] already ran the full CPU ProgPoW check.
+    ///
+    /// GPU backends return device-prefiltered nonces. Those hits still need a 256-bit
+    /// CPU verification, which the pool miner runs on a dedicated thread so the GPU
+    /// can start the next OpenCL launch immediately.
+    fn search_is_verified(&self) -> bool {
+        true
+    }
 }
 
 /// `nonce` lies in `[start, start+count)`, including the final `u64` partition.
@@ -119,18 +128,24 @@ impl MineBackend for CpuBackend {
 
 /// Nonces between Stop checks inside one GPU `search`.
 ///
-/// 262,144 nonces is about 30–50 ms on a 5–8 MH/s GPU. The device library cannot see the
-/// stop flag or a new share target, so returning here lets the worker drop a stale batch
-/// and keeps Stop Mining snappy.
-const GPU_STOP_CHUNK: u64 = 1 << 18;
+/// 4,194,304 nonces is `bbc-miner-gpu`'s `LAUNCH_MAX` and covers several adaptive ~100 ms
+/// OpenCL launches on an 18 MH/s GPU. Passing a shorter range cuts every launch, and cut
+/// launches never update the adaptive sizer. The device library cannot see the stop flag
+/// or a new share target, so returning here lets the worker drop a stale batch. At solo
+/// speed one 4M range finishes in about 230 ms.
+pub const GPU_STOP_CHUNK: u64 = 1 << 22;
 
-/// OpenCL or CUDA device. Candidates are re-verified with the CPU ProgPoW implementation
-/// the pool uses, so a kernel bug cannot submit an invalid share.
+/// Bound on raw GPU hits waiting for the CPU verifier. A full queue applies backpressure
+/// instead of stalling the device on light-cache ProgPoW.
+pub const GPU_VERIFY_QUEUE: usize = 256;
+
+/// OpenCL or CUDA device. [`MineBackend::search`] returns the kernel's top-64-bit hits;
+/// the engine re-checks each nonce on a dedicated CPU thread with the same ProgPoW
+/// implementation the pool uses, so a kernel bug cannot submit an invalid share.
 struct LinkedGpu {
     kind: &'static str,
     miner: Box<dyn GpuMiner>,
     cfg: bbc_pow::progpow::ProgPowConfig,
-    algo: ProgPow094,
 }
 
 impl LinkedGpu {
@@ -142,7 +157,6 @@ impl LinkedGpu {
             kind,
             miner,
             cfg: *algo.config(),
-            algo,
         })
     }
 }
@@ -180,15 +194,11 @@ impl MineBackend for LinkedGpu {
             cursor = cursor.wrapping_add(n);
             left = left.saturating_sub(n);
             for nonce in hits {
-                let r = self
-                    .algo
-                    .evaluate(preimage, height, nonce)
-                    .map_err(|e| e.to_string())?;
-                if accept_share(start, count, nonce, r.value, target) {
+                if nonce_in_range(start, count, nonce) {
                     out.push(Candidate {
                         nonce,
-                        mix: r.mix_hash,
-                        value: r.value,
+                        mix: Hash32([0; 32]),
+                        value: U256::ZERO,
                     });
                 }
             }
@@ -203,12 +213,61 @@ impl MineBackend for LinkedGpu {
     fn device_label(&self) -> String {
         self.miner.name()
     }
+
+    fn search_is_verified(&self) -> bool {
+        false
+    }
+}
+
+/// Re-check one GPU nonce with light-cache ProgPoW and the full 256-bit target.
+pub fn verify_gpu_nonce(
+    algo: &ProgPow094,
+    preimage: &Hash32,
+    height: u64,
+    start: u64,
+    count: u64,
+    nonce: u64,
+    target: U256,
+) -> Result<Option<Candidate>, String> {
+    let r = algo
+        .evaluate(preimage, height, nonce)
+        .map_err(|e| e.to_string())?;
+    if accept_share(start, count, nonce, r.value, target) {
+        Ok(Some(Candidate {
+            nonce,
+            mix: r.mix_hash,
+            value: r.value,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// One raw GPU hit waiting for CPU verification.
+#[derive(Clone, Debug)]
+pub struct RawGpuHit {
+    /// Header preimage hashed by the kernel.
+    pub preimage: Hash32,
+    /// Block height (selects the ProgPoW epoch/period).
+    pub height: u64,
+    /// Start of the searched nonce range.
+    pub start: u64,
+    /// Length of the searched nonce range.
+    pub count: u64,
+    /// Full 256-bit target used for this search.
+    pub target: U256,
+    /// Device-reported nonce.
+    pub nonce: u64,
 }
 
 /// GPU stop-check stride, exposed for tests.
-#[cfg(test)]
 pub fn gpu_stop_chunk() -> u64 {
     GPU_STOP_CHUNK
+}
+
+/// Mainnet ProgPoW verifier used by the CPU backend and the GPU share checker.
+pub fn mainnet_verifier() -> Result<ProgPow094, String> {
+    mainnet_algo()
 }
 
 /// GPUs the UI can offer. `*_linked` is whether this binary was built with the backend.
@@ -467,6 +526,33 @@ mod tests {
             !outside
                 .iter()
                 .any(|c| nonce_in_range(start, count, c.nonce))
+        );
+    }
+
+    #[test]
+    fn cpu_verifier_keeps_full_target_hits_and_drops_misses() {
+        let algo = mainnet_verifier().unwrap();
+        let header_bytes: [u8; 32] = hex::decode(HEADER).unwrap().try_into().unwrap();
+        let preimage = Hash32(header_bytes);
+        let cpu = algo.evaluate(&preimage, 0, 0).unwrap();
+        let kept = verify_gpu_nonce(&algo, &preimage, 0, 0, 1, 0, cpu.value)
+            .unwrap()
+            .expect("nonce 0 meets its own hash target");
+        assert_eq!(kept.nonce, 0);
+        assert_eq!(kept.mix, cpu.mix_hash);
+        assert_eq!(kept.value, cpu.value);
+        let hard = cpu.value.saturating_sub(U256::from(1u8));
+        assert!(
+            verify_gpu_nonce(&algo, &preimage, 0, 0, 1, 0, hard)
+                .unwrap()
+                .is_none(),
+            "a hash above the 256-bit target must be dropped"
+        );
+        assert!(
+            verify_gpu_nonce(&algo, &preimage, 0, 1, 1, 0, U256::MAX)
+                .unwrap()
+                .is_none(),
+            "a nonce outside the searched range must be dropped"
         );
     }
 }

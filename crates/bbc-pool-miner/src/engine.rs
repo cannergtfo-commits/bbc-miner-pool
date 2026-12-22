@@ -1,6 +1,9 @@
 //! Stratum session: connect, authorize, mine the assigned nonce partition, submit shares.
 
-use crate::backend::{Candidate, CpuBackend, MineBackend, backend_from_name};
+use crate::backend::{
+    Candidate, CpuBackend, GPU_VERIFY_QUEUE, MineBackend, RawGpuHit, backend_from_name,
+    mainnet_verifier, verify_gpu_nonce,
+};
 use crate::tls::{client_config, pool_host};
 use bbc_crypto::Hash32;
 use bbc_pool_protocol::difficulty::{hash_meets_target, parse_target_hex, share_target};
@@ -12,7 +15,9 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long one TCP connect attempt may block before Stop is checked again.
@@ -30,17 +35,20 @@ pub const DEFAULT_POOL: &str = "pool.blazarforce.net:3333";
 pub const DEFAULT_BATCH: u64 = 32;
 /// Nonces per OpenCL/CUDA search.
 ///
-/// Large enough for one GPU launch, and small enough that a difficulty-1 target (every
-/// hash is a share) cannot fill the kernel's 256-hit cap and stop the scan early. The
-/// OpenCL kernel records at most 4 hits per launch; the pool's vardiff raises difficulty
-/// until hits are rare enough that every one is kept and re-verified.
-pub const GPU_STEP: u64 = 1 << 20;
+/// 4,194,304 nonces is `bbc-miner-gpu`'s `LAUNCH_MAX`. The device library then sizes each
+/// OpenCL launch to about 100 ms (~1.8M nonces on an 18 MH/s GPU) instead of cutting every
+/// launch short. The pool's vardiff raises difficulty until hits are rare enough that the
+/// kernel's 256-hit cap does not stop the scan early.
+pub const GPU_STEP: u64 = 1 << 22;
 /// GPU hashes between Stop, `mining.set_difficulty`, and new-job checks.
 ///
-/// 262,144 nonces is about 30–50 ms on a 5–8 MH/s GPU, matching solo launch efficiency
-/// while keeping Stop Mining under 100 ms. The worker returns here so a difficulty
+/// Matches [`GPU_STEP`] so `miner.search` can run full adaptive launches across a 4M-nonce
+/// range. At 18 MH/s that range finishes in about 230 ms, so Stop Mining and a job or
+/// difficulty change still abort between searches. The worker returns here so a difficulty
 /// raise or a new job drops the rest of the old batch instead of submitting it.
-pub const GPU_CHECK_CHUNK: u64 = 1 << 18;
+pub const GPU_CHECK_CHUNK: u64 = 1 << 22;
+/// How long the share verifier waits on the hit channel before re-checking Stop.
+const VERIFY_RECV_SLICE: Duration = Duration::from_millis(50);
 /// Shares written per Stratum turn. The next turn reads `mining.set_difficulty` before
 /// any further submit, so a diff-1 OpenCL burst cannot flood the pool.
 const SUBMIT_BATCH: usize = 4;
@@ -557,6 +565,8 @@ impl Telemetry {
 pub struct SessionRuntime {
     shared: Shared,
     workers: Vec<std::thread::JoinHandle<()>>,
+    verifier: Option<JoinHandle<()>>,
+    verify_tx: Option<SyncSender<VerifyJob>>,
 }
 
 impl SessionRuntime {
@@ -602,7 +612,27 @@ impl SessionRuntime {
         let found = Arc::new(Mutex::new(Vec::new()));
         let started = Instant::now();
         let mut workers = Vec::new();
+        let mut verifier = None;
+        let mut verify_tx = None;
         if let Some(gpu) = gpu {
+            let (tx, rx) = mpsc::sync_channel(GPU_VERIFY_QUEUE);
+            match spawn_share_verifier(
+                rx,
+                state.clone(),
+                found.clone(),
+                control.clone(),
+                fatal.clone(),
+            ) {
+                Ok(handle) => {
+                    verifier = Some(handle);
+                    verify_tx = Some(tx.clone());
+                }
+                Err(e) => {
+                    telemetry.set_error(&e);
+                    control.unwind();
+                    return Err(e);
+                }
+            }
             let state = state.clone();
             let hashes = hashes.clone();
             let found = found.clone();
@@ -610,7 +640,17 @@ impl SessionRuntime {
             let fatal = fatal.clone();
             workers.push(std::thread::spawn(move || {
                 worker_loop(
-                    gpu, 0, 1, GPU_STEP, state, hashes, found, control, true, fatal,
+                    gpu,
+                    0,
+                    1,
+                    GPU_STEP,
+                    state,
+                    hashes,
+                    found,
+                    control,
+                    true,
+                    fatal,
+                    Some(tx),
                 );
             }));
         } else {
@@ -643,6 +683,7 @@ impl SessionRuntime {
                         control,
                         false,
                         fatal,
+                        None,
                     );
                 }));
             }
@@ -656,6 +697,8 @@ impl SessionRuntime {
                 started,
             },
             workers,
+            verifier,
+            verify_tx,
         })
     }
 
@@ -728,9 +771,13 @@ impl SessionRuntime {
     }
 
     /// Stop search workers and release the GPU context / DAG.
-    pub fn shutdown(self, control: &SessionControl, telemetry: &Telemetry) {
+    pub fn shutdown(mut self, control: &SessionControl, telemetry: &Telemetry) {
         control.unwind();
         join_workers(self.workers);
+        self.verify_tx.take();
+        if let Some(verifier) = self.verifier.take() {
+            let _ = verifier.join();
+        }
         if control.user_stopped() {
             telemetry.mark_idle();
         }
@@ -788,6 +835,12 @@ enum SessionExit {
 struct Hit {
     job: JobNotify,
     cand: Candidate,
+}
+
+/// Raw GPU hit plus the job it was hashed for. The verifier fills in mix/value.
+struct VerifyJob {
+    job: JobNotify,
+    hit: RawGpuHit,
 }
 
 struct JobState {
@@ -1148,6 +1201,101 @@ fn join_workers(workers: Vec<std::thread::JoinHandle<()>>) {
     }
 }
 
+fn spawn_share_verifier(
+    rx: mpsc::Receiver<VerifyJob>,
+    state: Arc<Mutex<JobState>>,
+    found: Arc<Mutex<Vec<Hit>>>,
+    control: SessionControl,
+    fatal: Arc<Mutex<Option<String>>>,
+) -> Result<JoinHandle<()>, String> {
+    let algo = mainnet_verifier()?;
+    std::thread::Builder::new()
+        .name("bbc-share-verify".into())
+        .spawn(move || share_verifier_loop(algo, rx, state, found, control, fatal))
+        .map_err(|e| format!("share verifier thread: {e}"))
+}
+
+fn share_verifier_loop(
+    algo: bbc_pow::ProgPow094,
+    rx: mpsc::Receiver<VerifyJob>,
+    state: Arc<Mutex<JobState>>,
+    found: Arc<Mutex<Vec<Hit>>>,
+    control: SessionControl,
+    fatal: Arc<Mutex<Option<String>>>,
+) {
+    while !control.stopped() {
+        match rx.recv_timeout(VERIFY_RECV_SLICE) {
+            Ok(job) => {
+                if control.stopped() {
+                    break;
+                }
+                match verify_gpu_nonce(
+                    &algo,
+                    &job.hit.preimage,
+                    job.hit.height,
+                    job.hit.start,
+                    job.hit.count,
+                    job.hit.nonce,
+                    job.hit.target,
+                ) {
+                    Ok(Some(cand)) => queue_verified_hit(&state, &found, job.job, cand),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let mut slot = fatal.lock().unwrap_or_else(PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        control.unwind();
+                        return;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn queue_verified_hit(
+    state: &Mutex<JobState>,
+    found: &Mutex<Vec<Hit>>,
+    job: JobNotify,
+    cand: Candidate,
+) {
+    let (current, difficulty) = {
+        let g = state.lock().unwrap_or_else(PoisonError::into_inner);
+        (g.job.clone(), g.difficulty)
+    };
+    let Some(current) = current else {
+        return;
+    };
+    if admit_hit(&job, cand.value, &current, difficulty) {
+        found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Hit { job, cand });
+    }
+}
+
+fn enqueue_verify(tx: &SyncSender<VerifyJob>, job: VerifyJob, control: &SessionControl) -> bool {
+    let mut pending = job;
+    loop {
+        if control.stopped() {
+            return false;
+        }
+        match tx.try_send(pending) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(job)) => {
+                pending = job;
+                if control.wait_for_stop(Duration::from_millis(1)) {
+                    return false;
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     mut backend: Box<dyn MineBackend>,
@@ -1160,6 +1308,7 @@ fn worker_loop(
     control: SessionControl,
     fatal_on_error: bool,
     fatal: Arc<Mutex<Option<String>>>,
+    verify_tx: Option<SyncSender<VerifyJob>>,
 ) {
     let mut cursor = 0u64;
     let mut last_job = String::new();
@@ -1221,6 +1370,7 @@ fn worker_loop(
             } else {
                 left
             };
+            let search_start = at;
             match backend.search(&pre, j.height, at, step, target, control.stop_flag()) {
                 Ok(cands) => {
                     hashes.fetch_add(step, Ordering::Relaxed);
@@ -1235,6 +1385,32 @@ fn worker_loop(
                         continue;
                     };
                     if current.job_id != j.job_id {
+                        continue;
+                    }
+                    if !backend.search_is_verified() {
+                        let Some(tx) = verify_tx.as_ref() else {
+                            continue;
+                        };
+                        for cand in cands {
+                            let queued = enqueue_verify(
+                                tx,
+                                VerifyJob {
+                                    job: j.clone(),
+                                    hit: RawGpuHit {
+                                        preimage: pre,
+                                        height: j.height,
+                                        start: search_start,
+                                        count: step,
+                                        target,
+                                        nonce: cand.nonce,
+                                    },
+                                },
+                                &control,
+                            );
+                            if !queued {
+                                break;
+                            }
+                        }
                         continue;
                     }
                     let fresh: Vec<Candidate> = cands
@@ -1465,6 +1641,7 @@ mod tests {
     use super::*;
     use bbc_crypto::Address;
     use bbc_pool_protocol::encode_mainnet;
+    use bbc_pow::PowAlgorithm;
 
     #[test]
     fn validates_pool_worker_and_address() {
@@ -1539,8 +1716,12 @@ mod tests {
 
     #[test]
     fn gpu_check_chunk_matches_solo_efficiency() {
-        assert_eq!(GPU_CHECK_CHUNK, 262_144);
-        assert_eq!(crate::backend::gpu_stop_chunk(), 262_144);
+        assert_eq!(GPU_CHECK_CHUNK, 4_194_304);
+        assert_eq!(GPU_STEP, 4_194_304);
+        assert_eq!(crate::backend::gpu_stop_chunk(), 4_194_304);
+        const {
+            assert!(GPU_STEP >= GPU_CHECK_CHUNK);
+        }
     }
 
     #[test]
@@ -1645,6 +1826,7 @@ mod tests {
                 control_worker,
                 false,
                 Arc::new(Mutex::new(None)),
+                None,
             );
         });
         wait_flag(&entered);
@@ -1969,5 +2151,363 @@ mod tests {
         assert_eq!(tel.snapshot().state, "idle");
         done.store(true, Ordering::SeqCst);
         let _ = server.join();
+    }
+
+    fn easy_job(id: &str) -> JobNotify {
+        let mut j = job(id);
+        j.target = bbc_pool_protocol::difficulty::target_hex(bbc_types::U256::MAX);
+        j.nonce_count = 10_000;
+        j
+    }
+
+    struct RawHitBackend {
+        entered: Arc<AtomicBool>,
+        search_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        searches: Arc<AtomicU64>,
+        nonce: u64,
+        last_count: Arc<AtomicU64>,
+        block_until_stop: bool,
+    }
+
+    impl MineBackend for RawHitBackend {
+        fn search(
+            &mut self,
+            _preimage: &bbc_crypto::Hash32,
+            _height: u64,
+            start: u64,
+            count: u64,
+            _target: bbc_types::U256,
+            stop: &AtomicBool,
+        ) -> Result<Vec<Candidate>, String> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            self.last_count.store(count, Ordering::SeqCst);
+            *self.search_thread.lock().unwrap() = Some(std::thread::current().id());
+            self.entered.store(true, Ordering::SeqCst);
+            if self.block_until_stop {
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Ok(Vec::new());
+            }
+            if nonce_in_search(start, count, self.nonce) {
+                Ok(vec![Candidate {
+                    nonce: self.nonce,
+                    mix: bbc_crypto::Hash32([0; 32]),
+                    value: bbc_types::U256::ZERO,
+                }])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn name(&self) -> &'static str {
+            "opencl"
+        }
+
+        fn search_is_verified(&self) -> bool {
+            false
+        }
+    }
+
+    fn nonce_in_search(start: u64, count: u64, nonce: u64) -> bool {
+        crate::backend::nonce_in_range(start, count, nonce)
+    }
+
+    fn wait_found(found: &Mutex<Vec<Hit>>, want: usize) {
+        let start = Instant::now();
+        while found.lock().unwrap().len() < want {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "verifier never queued a share"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn gpu_hits_are_verified_off_the_search_thread() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let search_thread = Arc::new(Mutex::new(None));
+        let searches = Arc::new(AtomicU64::new(0));
+        let last_count = Arc::new(AtomicU64::new(0));
+        let backend = RawHitBackend {
+            entered: entered.clone(),
+            search_thread: search_thread.clone(),
+            searches: searches.clone(),
+            nonce: 0,
+            last_count: last_count.clone(),
+            block_until_stop: false,
+        };
+        let state = Arc::new(Mutex::new(JobState {
+            job: Some(easy_job("1")),
+            difficulty: 1,
+            ..JobState::new()
+        }));
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let control = SessionControl::new();
+        let fatal = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::sync_channel(GPU_VERIFY_QUEUE);
+        let verifier = spawn_share_verifier(
+            rx,
+            state.clone(),
+            found.clone(),
+            control.clone(),
+            fatal.clone(),
+        )
+        .unwrap();
+        let worker = std::thread::spawn({
+            let state = state.clone();
+            let found = found.clone();
+            let control = control.clone();
+            let fatal = fatal.clone();
+            move || {
+                worker_loop(
+                    Box::new(backend),
+                    0,
+                    1,
+                    GPU_STEP,
+                    state,
+                    Arc::new(AtomicU64::new(0)),
+                    found,
+                    control,
+                    true,
+                    fatal,
+                    Some(tx),
+                );
+            }
+        });
+        wait_flag(&entered);
+        let overlap_deadline = Instant::now() + Duration::from_secs(2);
+        let mut overlapped = false;
+        while Instant::now() < overlap_deadline {
+            if searches.load(Ordering::SeqCst) >= 2 && found.lock().unwrap().is_empty() {
+                overlapped = true;
+                break;
+            }
+            if !found.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait_found(&found, 1);
+        let queued = found.lock().unwrap();
+        assert_eq!(queued[0].cand.nonce, 0);
+        assert_ne!(queued[0].cand.mix, bbc_crypto::Hash32([0; 32]));
+        drop(queued);
+        let search_id = search_thread.lock().unwrap().expect("search thread");
+        assert_ne!(
+            search_id,
+            verifier.thread().id(),
+            "CPU ProgPoW verification ran on the GPU search thread"
+        );
+        assert!(
+            overlapped || searches.load(Ordering::SeqCst) >= 2,
+            "GPU thread stalled until verification finished"
+        );
+        assert!(
+            last_count.load(Ordering::SeqCst) <= GPU_CHECK_CHUNK,
+            "GPU search range exceeded the stop-check chunk"
+        );
+        control.stop();
+        worker.join().unwrap();
+        drop(verifier);
+        assert!(fatal.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn verifier_drops_invalid_stale_and_low_diff_hits() {
+        let algo = mainnet_verifier().unwrap();
+        let current = easy_job("1");
+        let pre = parse_hash(&current.pow_preimage).unwrap();
+        let hash0 = algo.evaluate(&pre, current.height, 0).unwrap();
+
+        // Invalid: full 256-bit target harder than this hash.
+        let hard = hash0.value.saturating_sub(bbc_types::U256::from(1u64));
+        assert!(
+            verify_gpu_nonce(&algo, &pre, current.height, 0, 16, 0, hard)
+                .unwrap()
+                .is_none()
+        );
+
+        let state = Mutex::new(JobState {
+            job: Some(current.clone()),
+            difficulty: 1,
+            ..JobState::new()
+        });
+        let found = Mutex::new(Vec::new());
+        let cand = verify_gpu_nonce(&algo, &pre, current.height, 0, 16, 0, bbc_types::U256::MAX)
+            .unwrap()
+            .expect("easy target");
+        queue_verified_hit(&state, &found, current.clone(), cand);
+        assert_eq!(found.lock().unwrap().len(), 1);
+
+        // Stale job.
+        found.lock().unwrap().clear();
+        state.lock().unwrap().job = Some(easy_job("2"));
+        queue_verified_hit(&state, &found, current.clone(), cand);
+        assert!(
+            found.lock().unwrap().is_empty(),
+            "stale job hit was queued for submit"
+        );
+
+        // Low difficulty: raise the live share difficulty above this hash.
+        // `job` uses a hard network target, so a difficulty raise actually tightens
+        // `search_target`. `easy_job` leaves the network target at MAX, which would
+        // keep every hash admissible.
+        let tight = job("1");
+        state.lock().unwrap().job = Some(tight.clone());
+        state.lock().unwrap().difficulty = 1;
+        assert!(admit_hit(&tight, cand.value, &tight, 1));
+        let mut hard_diff = 2u64;
+        while admit_hit(&tight, cand.value, &tight, hard_diff) {
+            hard_diff = hard_diff.saturating_mul(2);
+            assert!(hard_diff < 1 << 40, "could not find a rejecting difficulty");
+        }
+        state.lock().unwrap().difficulty = hard_diff;
+        queue_verified_hit(&state, &found, tight.clone(), cand);
+        assert!(
+            found.lock().unwrap().is_empty(),
+            "low-difficulty hit was queued for submit"
+        );
+
+        // submittable() is the last filter before mining.submit.
+        let state = Mutex::new(JobState {
+            job: Some(tight.clone()),
+            difficulty: hard_diff,
+            ..JobState::new()
+        });
+        let found = Mutex::new(vec![Hit { job: tight, cand }]);
+        assert!(submittable(&state, &found).is_empty());
+    }
+
+    #[test]
+    fn stop_and_job_switch_end_raw_gpu_search_promptly() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let backend = RawHitBackend {
+            entered: entered.clone(),
+            search_thread: Arc::new(Mutex::new(None)),
+            searches: Arc::new(AtomicU64::new(0)),
+            nonce: 0,
+            last_count: Arc::new(AtomicU64::new(0)),
+            block_until_stop: true,
+        };
+        let state = Arc::new(Mutex::new(JobState {
+            job: Some(easy_job("1")),
+            ..JobState::new()
+        }));
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let control = SessionControl::new();
+        let fatal = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::sync_channel(GPU_VERIFY_QUEUE);
+        let verifier = spawn_share_verifier(
+            rx,
+            state.clone(),
+            found.clone(),
+            control.clone(),
+            fatal.clone(),
+        )
+        .unwrap();
+        let worker = std::thread::spawn({
+            let state = state.clone();
+            let found = found.clone();
+            let control = control.clone();
+            move || {
+                worker_loop(
+                    Box::new(backend),
+                    0,
+                    1,
+                    GPU_STEP,
+                    state,
+                    Arc::new(AtomicU64::new(0)),
+                    found,
+                    control,
+                    true,
+                    fatal,
+                    Some(tx),
+                );
+            }
+        });
+        wait_flag(&entered);
+        let t0 = Instant::now();
+        control.stop();
+        worker.join().unwrap();
+        drop(verifier);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            t0.elapsed()
+        );
+
+        // Job switch: a gated verified backend already covers in-flight hits. Here the
+        // worker must leave the old job as soon as search returns.
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let backend = GateBackend {
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: 0,
+            hits: vec![Candidate {
+                nonce: 7,
+                mix: bbc_crypto::Hash32([0; 32]),
+                value: easy_only(),
+            }],
+        };
+        let state = Arc::new(Mutex::new(JobState {
+            job: Some(job("1")),
+            ..JobState::new()
+        }));
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let control = SessionControl::new();
+        let worker = std::thread::spawn({
+            let state = state.clone();
+            let found = found.clone();
+            let control = control.clone();
+            move || {
+                worker_loop(
+                    Box::new(backend),
+                    0,
+                    1,
+                    1,
+                    state,
+                    Arc::new(AtomicU64::new(0)),
+                    found,
+                    control,
+                    false,
+                    Arc::new(Mutex::new(None)),
+                    None,
+                );
+            }
+        });
+        wait_flag(&entered);
+        state.lock().unwrap().job = Some(job("2"));
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let t1 = Instant::now();
+        while state
+            .lock()
+            .unwrap()
+            .job
+            .as_ref()
+            .map(|j| j.job_id.as_str())
+            == Some("1")
+        {
+            assert!(t1.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        control.stop();
+        worker.join().unwrap();
+        assert!(
+            found.lock().unwrap().is_empty(),
+            "hit from the previous job was queued after the switch"
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "job switch took {:?}",
+            t1.elapsed()
+        );
     }
 }
