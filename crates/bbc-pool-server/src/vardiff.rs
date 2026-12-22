@@ -19,6 +19,9 @@ pub const DEFAULT_CPU_START_DIFFICULTY: u64 = 1_024;
 /// worker still finds a first share before the idle timeout. 8 × 1,024 = 8,192, which is
 /// about 164 s at 50 H/s.
 pub const CPU_RESUME_CAP_MULTIPLIER: u64 = 8;
+/// Share-rate measurement window. Difficulty is not lowered until this much time has
+/// elapsed since the connection started and since the last adjustment.
+pub const VARDIFF_WINDOW_SECS: u64 = 60;
 
 /// Highest stored difficulty a CPU / agent session will resume.
 pub fn cpu_resume_cap(cpu_start_difficulty: u64) -> u64 {
@@ -110,6 +113,54 @@ pub fn adjust(
     }
 }
 
+/// Observed share rate and clocks used to decide the next vardiff step.
+#[derive(Clone, Copy, Debug)]
+pub struct VardiffSample {
+    /// Current difficulty.
+    pub current: u64,
+    /// Shares (or submits) counted since the measurement window was anchored.
+    pub shares_in_window: u64,
+    /// Seconds since the measurement window was anchored.
+    pub window_elapsed_secs: u64,
+    /// Seconds since the Stratum connection started.
+    pub since_connect_secs: u64,
+    /// Seconds since the last difficulty adjustment.
+    pub since_adjust_secs: u64,
+    /// Target accepted shares per minute.
+    pub target_shares_per_min: u64,
+    /// Minimum difficulty.
+    pub min_difficulty: u64,
+    /// Maximum difficulty.
+    pub max_difficulty: u64,
+}
+
+/// Next difficulty from the shares observed in the current measurement window.
+///
+/// Upward steps fire as soon as the window already holds more than twice the target
+/// share count, so a fast rig still ramps quickly. Downward steps wait until a full
+/// [`VARDIFF_WINDOW_SECS`] has elapsed since the connection started, since the last
+/// adjustment, and since the measurement window was anchored. That keeps a fresh
+/// connection and a recent step-up from halving on the first few shares.
+pub fn next_difficulty(sample: VardiffSample) -> u64 {
+    let proposed = adjust(
+        sample.current,
+        sample.shares_in_window,
+        sample.target_shares_per_min,
+        sample.min_difficulty,
+        sample.max_difficulty,
+    );
+    let cur = clamp_difficulty(sample.current, sample.min_difficulty, sample.max_difficulty);
+    if proposed < cur {
+        let window_ready = sample.window_elapsed_secs >= VARDIFF_WINDOW_SECS
+            && sample.since_connect_secs >= VARDIFF_WINDOW_SECS
+            && sample.since_adjust_secs >= VARDIFF_WINDOW_SECS;
+        if !window_ready {
+            return cur;
+        }
+    }
+    proposed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +241,82 @@ mod tests {
         assert_eq!(
             resume_difficulty_capped(None, DEFAULT_CPU_START_DIFFICULTY, 1, 1 << 48, Some(cap)),
             DEFAULT_CPU_START_DIFFICULTY
+        );
+    }
+
+    #[test]
+    fn does_not_halve_on_early_shares_or_right_after_a_step() {
+        let start = 65_536;
+        let sample = |current, shares, window, connect, adjust| VardiffSample {
+            current,
+            shares_in_window: shares,
+            window_elapsed_secs: window,
+            since_connect_secs: connect,
+            since_adjust_secs: adjust,
+            target_shares_per_min: 12,
+            min_difficulty: 1,
+            max_difficulty: DEFAULT_MAX_DIFFICULTY,
+        };
+        // Fresh connection: one share after a few seconds is not a 60 s sample.
+        assert_eq!(next_difficulty(sample(start, 1, 3, 3, 3)), start);
+        // Right after a step-up the window is empty again, even if the connection is old.
+        assert_eq!(next_difficulty(sample(start * 2, 1, 2, 120, 2)), start * 2);
+        // A full quiet window may lower once.
+        assert_eq!(next_difficulty(sample(start, 1, 60, 60, 60)), start / 2);
+    }
+
+    #[test]
+    fn high_rate_still_ramps_up_before_the_window_fills() {
+        let sample = |current, shares, elapsed| VardiffSample {
+            current,
+            shares_in_window: shares,
+            window_elapsed_secs: elapsed,
+            since_connect_secs: elapsed,
+            since_adjust_secs: elapsed,
+            target_shares_per_min: 12,
+            min_difficulty: 1,
+            max_difficulty: DEFAULT_MAX_DIFFICULTY,
+        };
+        assert_eq!(next_difficulty(sample(4, 40, 5)), 8);
+        assert_eq!(next_difficulty(sample(4, 12, 60)), 4);
+    }
+
+    #[test]
+    fn steady_share_stream_settles_without_whipsaw() {
+        let mut diff = 65_536u64;
+        let mut window_start = 0u64;
+        let mut last_adjust = 0u64;
+        let connected = 0u64;
+        let mut shares = 0u64;
+        // 12 shares per minute for four minutes, one share every 5 seconds.
+        for i in 1..=48u64 {
+            let now = i * 5;
+            if now.saturating_sub(window_start) > VARDIFF_WINDOW_SECS {
+                window_start = now.saturating_sub(VARDIFF_WINDOW_SECS);
+                shares = 12;
+            } else {
+                shares = shares.saturating_add(1);
+            }
+            let next = next_difficulty(VardiffSample {
+                current: diff,
+                shares_in_window: shares,
+                window_elapsed_secs: now.saturating_sub(window_start),
+                since_connect_secs: now.saturating_sub(connected),
+                since_adjust_secs: now.saturating_sub(last_adjust),
+                target_shares_per_min: 12,
+                min_difficulty: 1,
+                max_difficulty: DEFAULT_MAX_DIFFICULTY,
+            });
+            if next != diff {
+                diff = next;
+                last_adjust = now;
+                window_start = now;
+                shares = 0;
+            }
+        }
+        assert_eq!(
+            diff, 65_536,
+            "steady 12 shares/min moved difficulty to {diff}"
         );
     }
 }

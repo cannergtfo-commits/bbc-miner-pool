@@ -585,6 +585,12 @@ struct StratumSession {
     malformed: u32,
     invalid_shares: u32,
     authorized_once: bool,
+    /// Unix seconds when this Stratum connection started.
+    connected_at: u64,
+    /// Unix seconds of the last vardiff change. Starts at [`Self::connected_at`].
+    last_adjust_at: u64,
+    /// Unix seconds when the current share-rate window was anchored.
+    window_start: u64,
 }
 
 /// Difficulty a share may still be credited at, if the grace window is open.
@@ -599,20 +605,54 @@ fn grace_floor(session: &StratumSession, now: u64) -> Option<u64> {
     }
 }
 
-/// Raise vardiff. The grace floor stays at the last difficulty announced to the miner
-/// until [`VARDIFF_GRACE_SECS`] elapses, so a burst of shares hashed before the client
-/// saw `mining.set_difficulty` is not rejected as `low difficulty`.
-fn raise_vardiff(session: &mut StratumSession, next: u64, now: u64) {
+/// Count timestamps that still belong to the current vardiff window.
+fn window_count(times: &VecDeque<u64>, window_start: u64, now: u64) -> u64 {
+    times
+        .iter()
+        .filter(|t| **t >= window_start && now.saturating_sub(**t) <= vardiff::VARDIFF_WINDOW_SECS)
+        .count() as u64
+}
+
+/// Raise or lower vardiff. The grace floor stays at the last difficulty announced to the
+/// miner until [`VARDIFF_GRACE_SECS`] elapses, so a burst of shares hashed before the
+/// client saw `mining.set_difficulty` is not rejected as `low difficulty`. Any change
+/// re-anchors the measurement window so difficulty cannot step again on the same sample.
+fn apply_vardiff(session: &mut StratumSession, next: u64, now: u64) {
     if next == session.difficulty {
         return;
     }
-    let open = session.grace_until.is_some_and(|until| now < until);
-    if !open {
-        let floor = session.sent_difficulty.unwrap_or(session.difficulty);
-        session.grace_difficulty = Some(floor.min(session.difficulty));
-        session.grace_until = Some(now.saturating_add(VARDIFF_GRACE_SECS));
+    if next > session.difficulty {
+        let open = session.grace_until.is_some_and(|until| now < until);
+        if !open {
+            let floor = session.sent_difficulty.unwrap_or(session.difficulty);
+            session.grace_difficulty = Some(floor.min(session.difficulty));
+            session.grace_until = Some(now.saturating_add(VARDIFF_GRACE_SECS));
+        }
     }
     session.difficulty = next;
+    session.last_adjust_at = now;
+    session.window_start = now;
+    session.share_times.clear();
+}
+
+/// Retarget vardiff from the shares and submits observed since the window was anchored.
+fn retarget_vardiff(session: &mut StratumSession, pool: &Pool, now: u64) {
+    let observed = window_count(&session.share_times, session.window_start, now).max(window_count(
+        &session.submit_times,
+        session.window_start,
+        now,
+    ));
+    let next = vardiff::next_difficulty(vardiff::VardiffSample {
+        current: session.difficulty,
+        shares_in_window: observed,
+        window_elapsed_secs: now.saturating_sub(session.window_start),
+        since_connect_secs: now.saturating_sub(session.connected_at),
+        since_adjust_secs: now.saturating_sub(session.last_adjust_at),
+        target_shares_per_min: pool.cfg.vardiff_shares_per_min,
+        min_difficulty: pool.cfg.min_difficulty,
+        max_difficulty: pool.cfg.max_difficulty,
+    });
+    apply_vardiff(session, next, now);
 }
 
 /// Count a rejected share toward the disconnect limit.
@@ -702,14 +742,7 @@ fn handle_stratum(
             if session.submit_times.len() > MAX_SUBMITS_PER_MIN {
                 // Count the burst toward vardiff so difficulty still climbs, then reject
                 // this submit without disconnecting.
-                let next = vardiff::adjust(
-                    session.difficulty,
-                    session.submit_times.len() as u64,
-                    pool.cfg.vardiff_shares_per_min,
-                    pool.cfg.min_difficulty,
-                    pool.cfg.max_difficulty,
-                );
-                raise_vardiff(session, next, now);
+                retarget_vardiff(session, pool, now);
                 let _ = pool.store.touch_worker(&addr, session.difficulty, now);
                 return Ok(Some(StratumResponse {
                     id: req.id.clone(),
@@ -745,16 +778,7 @@ fn handle_stratum(
                     {
                         session.share_times.pop_front();
                     }
-                    let observed =
-                        (session.share_times.len() as u64).max(session.submit_times.len() as u64);
-                    let next = vardiff::adjust(
-                        session.difficulty,
-                        observed,
-                        pool.cfg.vardiff_shares_per_min,
-                        pool.cfg.min_difficulty,
-                        pool.cfg.max_difficulty,
-                    );
-                    raise_vardiff(session, next, now);
+                    retarget_vardiff(session, pool, now);
                     let _ = pool.store.touch_worker(&addr, session.difficulty, now);
                     Ok(Some(StratumResponse {
                         id: req.id.clone(),
@@ -846,6 +870,7 @@ pub fn serve_stratum_io_on<S: Read + Write>(
         pool.cfg.min_difficulty,
         pool.cfg.max_difficulty,
     );
+    let connected_at = Pool::now();
     let mut session = StratumSession {
         authorized: None,
         start_difficulty: start,
@@ -861,6 +886,9 @@ pub fn serve_stratum_io_on<S: Read + Write>(
         malformed: 0,
         invalid_shares: 0,
         authorized_once: false,
+        connected_at,
+        last_adjust_at: connected_at,
+        window_start: connected_at,
     };
     let mut tmp = [0u8; 2048];
     let started = Instant::now();
@@ -1636,6 +1664,9 @@ mod tests {
             malformed: 0,
             invalid_shares: 0,
             authorized_once: false,
+            connected_at: 1_700_000_000,
+            last_adjust_at: 1_700_000_000,
+            window_start: 1_700_000_000,
         }
     }
 
@@ -1659,14 +1690,18 @@ mod tests {
                 "share {i} rejected at difficulty {} grace {prev:?}",
                 session.difficulty
             );
-            let next = vardiff::adjust(
-                session.difficulty,
-                session.share_times.len() as u64,
-                12,
-                1,
-                vardiff::DEFAULT_MAX_DIFFICULTY,
-            );
-            raise_vardiff(&mut session, next, now);
+            let observed = window_count(&session.share_times, session.window_start, now);
+            let next = vardiff::next_difficulty(vardiff::VardiffSample {
+                current: session.difficulty,
+                shares_in_window: observed,
+                window_elapsed_secs: now.saturating_sub(session.window_start),
+                since_connect_secs: now.saturating_sub(session.connected_at),
+                since_adjust_secs: now.saturating_sub(session.last_adjust_at),
+                target_shares_per_min: 12,
+                min_difficulty: 1,
+                max_difficulty: vardiff::DEFAULT_MAX_DIFFICULTY,
+            });
+            apply_vardiff(&mut session, next, now);
         }
         assert!(session.difficulty > 1, "vardiff did not rise");
         assert_eq!(grace_floor(&session, now), Some(1));
@@ -1674,6 +1709,95 @@ mod tests {
         let later = now + VARDIFF_GRACE_SECS;
         assert!(grace_floor(&session, later).is_none());
         assert!(credited_difficulty(value, session.difficulty, None).is_none());
+    }
+
+    fn retarget_session(session: &mut StratumSession, now: u64) {
+        let observed = window_count(&session.share_times, session.window_start, now).max(
+            window_count(&session.submit_times, session.window_start, now),
+        );
+        let next = vardiff::next_difficulty(vardiff::VardiffSample {
+            current: session.difficulty,
+            shares_in_window: observed,
+            window_elapsed_secs: now.saturating_sub(session.window_start),
+            since_connect_secs: now.saturating_sub(session.connected_at),
+            since_adjust_secs: now.saturating_sub(session.last_adjust_at),
+            target_shares_per_min: 12,
+            min_difficulty: 1,
+            max_difficulty: vardiff::DEFAULT_MAX_DIFFICULTY,
+        });
+        apply_vardiff(session, next, now);
+    }
+
+    #[test]
+    fn vardiff_does_not_halve_on_fresh_or_post_step_shares() {
+        let mut session = blank_session(65_536);
+        let start = session.connected_at;
+        for i in 0..5 {
+            let now = start + i;
+            session.share_times.push_back(now);
+            retarget_session(&mut session, now);
+            assert_eq!(
+                session.difficulty, 65_536,
+                "fresh connection halved on share {i}"
+            );
+        }
+
+        let raised_at = start + 10;
+        apply_vardiff(&mut session, 131_072, raised_at);
+        session.share_times.push_back(raised_at + 1);
+        retarget_session(&mut session, raised_at + 1);
+        assert_eq!(
+            session.difficulty, 131_072,
+            "difficulty halved immediately after a step-up"
+        );
+
+        // After a full quiet window the pool may lower once, then must wait again.
+        let later = raised_at + vardiff::VARDIFF_WINDOW_SECS;
+        session.share_times.push_back(later);
+        retarget_session(&mut session, later);
+        assert_eq!(session.difficulty, 65_536);
+        session.share_times.push_back(later + 1);
+        retarget_session(&mut session, later + 1);
+        assert_eq!(
+            session.difficulty, 65_536,
+            "difficulty halved again on the next share"
+        );
+    }
+
+    #[test]
+    fn vardiff_steady_stream_stays_flat_and_fast_rig_ramps_up() {
+        let mut steady = blank_session(65_536);
+        let start = steady.connected_at;
+        for i in 1..=48 {
+            let now = start + i * 5;
+            while steady
+                .share_times
+                .front()
+                .is_some_and(|t| now.saturating_sub(*t) > 60)
+            {
+                steady.share_times.pop_front();
+            }
+            steady.share_times.push_back(now);
+            retarget_session(&mut steady, now);
+        }
+        assert_eq!(
+            steady.difficulty, 65_536,
+            "steady 12 shares/min whipsawed to {}",
+            steady.difficulty
+        );
+
+        let mut fast = blank_session(4);
+        let t0 = fast.connected_at;
+        for _ in 0..40 {
+            let now = t0 + 1;
+            fast.share_times.push_back(now);
+            retarget_session(&mut fast, now);
+        }
+        assert!(
+            fast.difficulty > 4,
+            "high share rate did not ramp difficulty, stayed at {}",
+            fast.difficulty
+        );
     }
 
     #[test]
