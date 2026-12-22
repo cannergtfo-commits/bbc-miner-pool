@@ -46,7 +46,15 @@ use work::PoolWork;
 /// Maximum malformed JSON lines before disconnect.
 const MAX_MALFORMED: u32 = 8;
 /// Maximum invalid shares before disconnect.
+///
+/// `stale job` rejects are not counted: a new block makes in-flight GPU shares stale, and
+/// that is not a misbehaving miner.
 const MAX_INVALID_SHARES: u32 = 32;
+/// Seconds after a vardiff raise during which shares may still meet the difficulty the
+/// miner was last told. A fast GPU finishes a batch that was hashed at that difficulty
+/// before it can read `mining.set_difficulty`. The floor does not walk up when vardiff
+/// doubles several times inside one burst.
+const VARDIFF_GRACE_SECS: u64 = 15;
 /// Maximum `mining.submit` calls per connection per minute.
 const MAX_SUBMITS_PER_MIN: usize = 120;
 
@@ -293,7 +301,7 @@ pub fn parse_mix(mix_hex: &str) -> Result<[u8; 32], String> {
     mix_bytes.try_into().map_err(|_| "mix length".to_string())
 }
 
-/// Difficulty to credit: current, or previous during the vardiff grace window.
+/// Difficulty to credit: current, or the last announced difficulty during the vardiff grace window.
 pub fn credited_difficulty(
     value: bbc_types::U256,
     current: u64,
@@ -370,7 +378,11 @@ struct StratumSession {
     authorized: Option<String>,
     difficulty: u64,
     sent_difficulty: Option<u64>,
-    prev_difficulty: Option<u64>,
+    /// Lowest difficulty still accepted for in-flight shares. This is the difficulty last
+    /// sent to the miner, not the previous internal vardiff step.
+    grace_difficulty: Option<u64>,
+    /// Unix seconds when [`Self::grace_difficulty`] stops applying.
+    grace_until: Option<u64>,
     range: nonce::NonceRange,
     last_job: u64,
     share_times: VecDeque<u64>,
@@ -378,6 +390,49 @@ struct StratumSession {
     malformed: u32,
     invalid_shares: u32,
     authorized_once: bool,
+}
+
+/// Difficulty a share may still be credited at, if the grace window is open.
+fn grace_floor(session: &StratumSession, now: u64) -> Option<u64> {
+    let (Some(diff), Some(until)) = (session.grace_difficulty, session.grace_until) else {
+        return None;
+    };
+    if now >= until || diff == session.difficulty {
+        None
+    } else {
+        Some(diff)
+    }
+}
+
+/// Raise vardiff. The grace floor stays at the last difficulty announced to the miner
+/// until [`VARDIFF_GRACE_SECS`] elapses, so a burst of shares hashed before the client
+/// saw `mining.set_difficulty` is not rejected as `low difficulty`.
+fn raise_vardiff(session: &mut StratumSession, next: u64, now: u64) {
+    if next == session.difficulty {
+        return;
+    }
+    let open = session.grace_until.is_some_and(|until| now < until);
+    if !open {
+        let floor = session.sent_difficulty.unwrap_or(session.difficulty);
+        session.grace_difficulty = Some(floor.min(session.difficulty));
+        session.grace_until = Some(now.saturating_add(VARDIFF_GRACE_SECS));
+    }
+    session.difficulty = next;
+}
+
+/// Count a rejected share toward the disconnect limit.
+///
+/// Stale jobs and low-difficulty shares are rejected but not strikes. A new block and a
+/// vardiff step both leave a fast GPU holding shares that were valid when hashed. The
+/// submit rate limit still caps a client that keeps sending them.
+fn note_rejected_share(session: &mut StratumSession, reason: &str) -> Result<(), String> {
+    if reason != "stale job" && reason != "low difficulty share" {
+        session.invalid_shares = session.invalid_shares.saturating_add(1);
+        if session.invalid_shares >= MAX_INVALID_SHARES {
+            return Err("too many invalid shares".into());
+        }
+    }
+    Ok(())
 }
 
 fn handle_stratum(
@@ -454,7 +509,7 @@ fn handle_stratum(
                 nonce,
                 mix_hex: mix,
                 difficulty: session.difficulty,
-                prev_difficulty: session.prev_difficulty,
+                prev_difficulty: grace_floor(session, now),
                 range: session.range,
             }) {
                 Ok(_) => {
@@ -471,10 +526,7 @@ fn handle_stratum(
                         session.share_times.len() as u64,
                         pool.cfg.vardiff_shares_per_min,
                     );
-                    if next != session.difficulty {
-                        session.prev_difficulty = Some(session.difficulty);
-                        session.difficulty = next;
-                    }
+                    raise_vardiff(session, next, now);
                     Ok(Some(StratumResponse {
                         id: req.id.clone(),
                         result: Some(json!(true)),
@@ -482,10 +534,7 @@ fn handle_stratum(
                     }))
                 }
                 Err(e) => {
-                    session.invalid_shares = session.invalid_shares.saturating_add(1);
-                    if session.invalid_shares >= MAX_INVALID_SHARES {
-                        return Err("too many invalid shares".into());
-                    }
+                    note_rejected_share(session, &e)?;
                     Ok(Some(StratumResponse {
                         id: req.id.clone(),
                         result: Some(json!(false)),
@@ -537,7 +586,8 @@ fn push_job<S: Write>(
             }),
         )?;
         session.last_job = seq;
-        session.prev_difficulty = None;
+        session.grace_difficulty = None;
+        session.grace_until = None;
         send_difficulty(stream, session.difficulty)?;
         session.sent_difficulty = Some(session.difficulty);
         return Ok(());
@@ -557,7 +607,8 @@ pub fn serve_stratum_io<S: Read + Write>(pool: Arc<Pool>, mut stream: S) -> Resu
         authorized: None,
         difficulty: pool.cfg.start_difficulty.max(1),
         sent_difficulty: None,
-        prev_difficulty: None,
+        grace_difficulty: None,
+        grace_until: None,
         range: partition(prefix),
         last_job: 0,
         share_times: VecDeque::new(),
@@ -1289,6 +1340,75 @@ mod tests {
         assert!(parse_mix("00").is_err());
         assert!(parse_mix(&"11".repeat(32)).is_ok());
         assert!(parse_mix("zz").is_err());
+    }
+
+    fn blank_session(difficulty: u64) -> StratumSession {
+        StratumSession {
+            authorized: None,
+            difficulty,
+            sent_difficulty: Some(difficulty),
+            grace_difficulty: None,
+            grace_until: None,
+            range: partition(0),
+            last_job: 0,
+            share_times: VecDeque::new(),
+            submit_times: VecDeque::new(),
+            malformed: 0,
+            invalid_shares: 0,
+            authorized_once: false,
+        }
+    }
+
+    #[test]
+    fn vardiff_burst_keeps_announced_difficulty_and_does_not_kick() {
+        let mut session = blank_session(1);
+        let now = 1_700_000_000u64;
+        // Meets difficulty 1 and misses difficulty 2. This is an in-flight share hashed
+        // before the miner has seen any `mining.set_difficulty`.
+        let value = share_target(2)
+            .0
+            .saturating_add(bbc_types::U256::from(1u64));
+        assert!(hash_meets_target(value, share_target(1).0));
+        assert!(!hash_meets_target(value, share_target(2).0));
+        for i in 0..89 {
+            session.share_times.push_back(now);
+            let prev = grace_floor(&session, now);
+            let credited = credited_difficulty(value, session.difficulty, prev);
+            assert!(
+                credited.is_some(),
+                "share {i} rejected at difficulty {} grace {prev:?}",
+                session.difficulty
+            );
+            let next = vardiff::adjust(session.difficulty, session.share_times.len() as u64, 12);
+            raise_vardiff(&mut session, next, now);
+        }
+        assert!(session.difficulty > 1, "vardiff did not rise");
+        assert_eq!(grace_floor(&session, now), Some(1));
+        assert_eq!(session.invalid_shares, 0);
+        let later = now + VARDIFF_GRACE_SECS;
+        assert!(grace_floor(&session, later).is_none());
+        assert!(credited_difficulty(value, session.difficulty, None).is_none());
+    }
+
+    #[test]
+    fn stale_jobs_do_not_count_toward_invalid_disconnect() {
+        let mut session = blank_session(4);
+        for _ in 0..MAX_INVALID_SHARES.saturating_add(8) {
+            assert!(note_rejected_share(&mut session, "stale job").is_ok());
+        }
+        assert_eq!(session.invalid_shares, 0);
+        for _ in 0..MAX_INVALID_SHARES.saturating_add(8) {
+            assert!(note_rejected_share(&mut session, "low difficulty share").is_ok());
+        }
+        assert_eq!(session.invalid_shares, 0);
+        for i in 0..MAX_INVALID_SHARES {
+            let err = note_rejected_share(&mut session, "bad mix");
+            if i + 1 == MAX_INVALID_SHARES {
+                assert_eq!(err, Err("too many invalid shares".into()));
+            } else {
+                assert!(err.is_ok(), "{err:?}");
+            }
+        }
     }
 
     #[test]

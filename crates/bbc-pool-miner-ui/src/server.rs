@@ -220,6 +220,7 @@ impl App {
     }
 
     fn snapshot_json(&self) -> Value {
+        self.reap_finished();
         let settings = lk(&self.inner.settings).clone();
         let (miner, logs) = {
             let run = lk(&self.inner.run);
@@ -281,14 +282,42 @@ impl App {
         })
     }
 
+    /// Join a session thread that has already exited, without holding `run` across the join.
+    fn reap_finished(&self) {
+        let handle = {
+            let mut run = lk(&self.inner.run);
+            match &run.join {
+                Some(j) if j.is_finished() => run.join.take(),
+                _ => return,
+            }
+        };
+        if let Some(j) = handle {
+            let _ = j.join();
+        }
+        let mut run = lk(&self.inner.run);
+        if run.join.is_none() {
+            if let Some(t) = &run.telemetry {
+                let state = t.snapshot().state;
+                if matches!(state.as_str(), "connecting" | "mining" | "stopping") {
+                    t.mark_idle();
+                }
+            }
+            run.control = None;
+        }
+    }
+
     fn start_mining(&self) -> Result<(), String> {
+        self.reap_finished();
         let settings = lk(&self.inner.settings).clone();
         let cfg = settings.miner_config()?;
-        let mut run = lk(&self.inner.run);
-        if run.control.as_ref().is_some_and(|c| !c.stopped()) {
-            return Err("the miner is already running".into());
-        }
-        if let Some(j) = run.join.take() {
+        let previous = {
+            let mut run = lk(&self.inner.run);
+            if run.control.as_ref().is_some_and(|c| !c.stopped()) {
+                return Err("the miner is already running".into());
+            }
+            run.join.take()
+        };
+        if let Some(j) = previous {
             let _ = j.join();
         }
         let control = SessionControl::new();
@@ -296,23 +325,78 @@ impl App {
         let c = control.clone();
         let t = telemetry.clone();
         let join = std::thread::spawn(move || {
-            let _ = run_session(cfg, c, t);
+            // One session returns when the pool drops the connection. Retry with a bounded
+            // backoff that Stop wakes immediately. Fatal errors (bad GPU, rejected auth)
+            // leave the telemetry state at `error` and are not retried.
+            let mut backoff = Duration::from_secs(1);
+            let max_backoff = Duration::from_secs(30);
+            loop {
+                if c.user_stopped() {
+                    break;
+                }
+                match run_session(cfg.clone(), c.clone(), t.clone()) {
+                    Ok(()) => break,
+                    Err(_) if c.user_stopped() => break,
+                    Err(_) if t.snapshot().state == "error" => break,
+                    Err(e) => {
+                        t.note_retry(&e);
+                        if c.wait_for_stop(backoff) {
+                            break;
+                        }
+                        let ms = backoff
+                            .as_millis()
+                            .saturating_mul(2)
+                            .min(max_backoff.as_millis());
+                        let ms = u64::try_from(ms).unwrap_or(30_000);
+                        backoff = Duration::from_millis(ms);
+                    }
+                }
+            }
+            if t.snapshot().state != "error" {
+                t.mark_idle();
+            }
         });
+        let mut run = lk(&self.inner.run);
+        if run.control.as_ref().is_some_and(|c| !c.stopped()) || run.join.is_some() {
+            control.stop();
+            drop(run);
+            let _ = join.join();
+            return Err("the miner is already running".into());
+        }
         run.control = Some(control);
         run.telemetry = Some(telemetry);
         run.join = Some(join);
         Ok(())
     }
 
+    /// Signal stop without holding the session mutex, then wait briefly for idle.
+    ///
+    /// The mining thread is not joined while `run` is locked, and this function does not
+    /// wait on a mutex the mining loop holds. Socket shutdown plus the stop flag unblocks
+    /// Stratum reads and backoff sleeps on Windows and Unix.
     fn stop_mining(&self) {
-        let mut run = lk(&self.inner.run);
-        if let Some(c) = &run.control {
+        self.reap_finished();
+        let (control, telemetry) = {
+            let run = lk(&self.inner.run);
+            (run.control.clone(), run.telemetry.clone())
+        };
+        if let Some(c) = &control {
             c.stop();
         }
-        if let Some(j) = run.join.take() {
-            let _ = j.join();
+        if let Some(t) = &telemetry {
+            t.begin_stopping();
         }
-        run.control = None;
+        let deadline = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < deadline {
+            let done = telemetry
+                .as_ref()
+                .is_none_or(|t| matches!(t.snapshot().state.as_str(), "idle" | "error"));
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.reap_finished();
     }
 
     async fn handle(&self, req: Request) -> Response {
@@ -392,6 +476,7 @@ impl App {
         let Ok(patch) = serde_json::from_slice::<SettingsPatch>(body) else {
             return json_status(StatusCode::BAD_REQUEST, json!({"error": "bad json"}));
         };
+        self.reap_finished();
         {
             let run = lk(&self.inner.run);
             if run.control.as_ref().is_some_and(|c| !c.stopped()) {
@@ -563,6 +648,8 @@ mod tests {
             assert!(!s.is_empty(), "{name}");
             assert!(!s.contains("https://"), "{name}: remote url");
         }
+        assert!(APP_JS.contains("/api/mine/stop"));
+        assert!(APP_JS.contains("Stopping…"));
         assert!(!INDEX_HTML.contains("<script>") && !INDEX_HTML.contains(" style="));
         assert!(!INDEX_HTML.contains(" onclick="));
         assert!(!APP_JS.contains("innerHTML") && !APP_JS.contains("eval("));
@@ -675,5 +762,101 @@ mod tests {
             assert_eq!(v["settings"]["backend"], "opencl");
         }
         assert!(sanitize_worker(v["settings"]["worker"].as_str().unwrap()).is_ok());
+    }
+
+    async fn state_of(router: &axum::Router) -> Value {
+        let req = Request::builder()
+            .uri("/api/state")
+            .header("host", "127.0.0.1:9")
+            .header("x-bbc-token", "tokentokentoken")
+            .body(Body::empty())
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stop_wakes_reconnect_backoff_and_returns_to_idle() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dir = std::env::temp_dir().join(format!(
+            "bbc-pool-ui-reconnect-{}-{port}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let address = bbc_pool_protocol::encode_mainnet(&bbc_crypto::Address([0x31; 32]));
+        let settings = json!({
+            "pool": format!("127.0.0.1:{port}"),
+            "tls": false,
+            "address": address,
+            "worker": "rig1",
+            "backend": "cpu",
+            "threads": 1,
+            "device": 0
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let app = App::new(9, "tokentokentoken".into(), "ab".repeat(16), dir);
+        let router = test_router(app);
+        let start = Request::builder()
+            .method("POST")
+            .uri("/api/mine/start")
+            .header("host", "127.0.0.1:9")
+            .header("content-type", "application/json")
+            .header("x-bbc-token", "tokentokentoken")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = router.clone().oneshot(start).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let v = state_of(&router).await;
+            let status = v["miner"]["status"].as_str().unwrap_or("");
+            if status.contains("Reconnecting") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "miner did not start reconnecting: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let t0 = Instant::now();
+        let stop = Request::builder()
+            .method("POST")
+            .uri("/api/mine/stop")
+            .header("host", "127.0.0.1:9")
+            .header("content-type", "application/json")
+            .header("x-bbc-token", "tokentokentoken")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), router.clone().oneshot(stop))
+            .await
+            .expect("stop hung in the reconnect backoff")
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut state = v["miner"]["state"].as_str().unwrap_or("").to_string();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state != "idle" && Instant::now() < deadline {
+            state = state_of(&router).await["miner"]["state"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state, "idle", "{v}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stop took {:?}",
+            t0.elapsed()
+        );
     }
 }
