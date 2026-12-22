@@ -108,7 +108,7 @@
 
     if (document.activeElement !== $('pool')) $('pool').value = s.pool || DEFAULT_POOL;
     if (document.activeElement !== $('address')) $('address').value = s.address || '';
-    if (document.activeElement !== $('worker')) $('worker').value = s.worker || 'cpu0';
+    if (document.activeElement !== $('worker')) $('worker').value = s.worker || 'rig1';
     $('tls').checked = !!s.tls;
     $('tls').disabled = running;
     $('pool').disabled = running;
@@ -140,7 +140,7 @@
     const g = st.gpus || {};
     const linked = { cpu: true, opencl: !!g.opencl_linked, cuda: !!g.cuda_linked };
     const tabs = ['cpu', 'cuda', 'opencl'];
-    if (!tabs.includes(hwTab)) hwTab = 'cpu';
+    if (!tabs.includes(hwTab)) hwTab = (g.opencl && g.opencl.length) ? 'opencl' : 'cpu';
     const hw = $('hwseg');
     hw.replaceChildren();
     const labels = { cpu: 'CPU', cuda: 'GPU · NVIDIA (CUDA)', opencl: 'GPU · OpenCL' };
@@ -301,14 +301,15 @@
   async function tick() {
     if (!token) return;
     try {
-      if (!busy) render(await api('/api/state'));
+      if (busy) return;
+      const st = await api('/api/state');
+      if (!S && st.settings && st.settings.backend) hwTab = st.settings.backend;
+      render(st);
     } catch (e) { setBanner('Lost contact with the BBC Pool Miner program: ' + e.message, true); }
   }
   (async () => {
     if (!await redeem()) return;
     await tick();
-    if (S && S.settings.backend) hwTab = S.settings.backend;
-    if (S) render(S);
     setInterval(tick, 1000);
   })();
 })();

@@ -179,7 +179,9 @@ fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl App {
     /// Build an app for `port`.
     pub fn new(port: u16, token: String, nonce: String, data: PathBuf) -> Self {
-        let settings = settings::load(&data.join("settings.json"));
+        let gpus = gpu_inventory();
+        let settings =
+            settings::load_with_opencl(&data.join("settings.json"), !gpus.opencl.is_empty());
         Self {
             inner: Arc::new(AppInner {
                 token,
@@ -197,7 +199,7 @@ impl App {
                     join: None,
                 }),
                 seq: Mutex::new(0),
-                gpus: Mutex::new(None),
+                gpus: Mutex::new(Some(gpus)),
             }),
         }
     }
@@ -551,6 +553,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use bbc_pool_miner::sanitize_worker;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -626,11 +629,14 @@ mod tests {
 
     #[tokio::test]
     async fn session_and_state_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("bbc-pool-ui-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let app = App::new(
             9,
             "tokentokentoken".into(),
             "abcdabcdabcdabcdabcdabcdabcdabcd".into(),
-            std::env::temp_dir().join(format!("bbc-pool-ui-{}", std::process::id())),
+            dir,
         );
         let router = test_router(app);
         let req = Request::builder()
@@ -659,7 +665,15 @@ mod tests {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["settings"]["pool"], "pool.blazarforce.net:3333");
+        assert_eq!(v["settings"]["device"], 0);
         assert_eq!(v["gpus"]["opencl_linked"], true);
         assert_eq!(v["gpus"]["cuda_linked"], false);
+        let opencl = v["gpus"]["opencl"].as_array().unwrap();
+        if opencl.is_empty() {
+            assert_eq!(v["settings"]["backend"], "cpu");
+        } else {
+            assert_eq!(v["settings"]["backend"], "opencl");
+        }
+        assert!(sanitize_worker(v["settings"]["worker"].as_str().unwrap()).is_ok());
     }
 }

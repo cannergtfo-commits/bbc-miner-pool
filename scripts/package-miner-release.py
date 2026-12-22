@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Package the one-click BBC pool miner for Windows or Linux.
+
+Each archive holds the two release binaries, a launcher, and README-MINER.txt
+at the archive root. Timestamps and owners are fixed so a rebuild of the same
+binaries produces the same archive bytes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import io
+import stat
+import tarfile
+import zipfile
+from pathlib import Path
+
+EPOCH = 1_577_836_800  # 2020-01-01 00:00:00 UTC
+ZIP_DATE = (2020, 1, 1, 0, 0, 0)
+
+README_WINDOWS = """\
+BBC Pool Miner
+Mine on BBC mainnet. Pool fee: 0%.
+
+1. Double-click start-pool-miner.bat
+2. Paste your bbc1q... payout address
+3. Click Start
+
+Watch live stats and payouts at https://pool.blazarforce.net/
+Pool fee: 0%.
+
+Leave the console window open while you mine. Closing it stops the miner.
+"""
+
+README_LINUX = """\
+BBC Pool Miner
+Mine on BBC mainnet. Pool fee: 0%.
+
+1. Run ./start-pool-miner.sh
+2. Paste your bbc1q... payout address
+3. Click Start
+
+Watch live stats and payouts at https://pool.blazarforce.net/
+Pool fee: 0%.
+
+Leave the terminal open while you mine. Closing it stops the miner.
+"""
+
+BAT = (
+    "@echo off\r\n"
+    'cd /d "%~dp0"\r\n'
+    "bbc-pool-miner-ui.exe\r\n"
+    "if errorlevel 1 (\r\n"
+    "  echo.\r\n"
+    "  echo BBC Pool Miner exited with an error. Read the message above.\r\n"
+    "  pause\r\n"
+    ")\r\n"
+)
+
+SH = """\
+#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+exec ./bbc-pool-miner-ui
+"""
+
+
+def read_bin(directory: Path, name: str) -> bytes:
+    path = directory / name
+    if not path.is_file():
+        raise SystemExit(f"missing binary: {path}")
+    data = path.read_bytes()
+    if not data:
+        raise SystemExit(f"empty binary: {path}")
+    return data
+
+
+def write_zip(dest: Path, files: list[tuple[str, bytes, int]]) -> None:
+    ordered = sorted(files, key=lambda item: item[0])
+    with zipfile.ZipFile(dest, "w") as archive:
+        for name, data, mode in ordered:
+            info = zipfile.ZipInfo(filename=name, date_time=ZIP_DATE)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = (mode & 0xFFFF) << 16
+            archive.writestr(info, data)
+
+
+def write_tar_gz(dest: Path, files: list[tuple[str, bytes, int]]) -> None:
+    ordered = sorted(files, key=lambda item: item[0])
+    with dest.open("wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=EPOCH) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+                for name, data, mode in ordered:
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    info.mtime = EPOCH
+                    info.mode = mode
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    info.type = tarfile.REGTYPE
+                    archive.addfile(info, io.BytesIO(data))
+
+
+def pack_windows(bin_dir: Path, out_dir: Path) -> Path:
+    files = [
+        ("bbc-pool-miner.exe", read_bin(bin_dir, "bbc-pool-miner.exe"), 0o755),
+        ("bbc-pool-miner-ui.exe", read_bin(bin_dir, "bbc-pool-miner-ui.exe"), 0o755),
+        ("start-pool-miner.bat", BAT.encode("ascii"), 0o644),
+        ("README-MINER.txt", README_WINDOWS.replace("\n", "\r\n").encode("ascii"), 0o644),
+    ]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / "bbc-pool-miner-windows-x86_64.zip"
+    write_zip(dest, files)
+    return dest
+
+
+def pack_linux(bin_dir: Path, out_dir: Path) -> Path:
+    files = [
+        ("bbc-pool-miner", read_bin(bin_dir, "bbc-pool-miner"), 0o755),
+        ("bbc-pool-miner-ui", read_bin(bin_dir, "bbc-pool-miner-ui"), 0o755),
+        ("start-pool-miner.sh", SH.encode("ascii"), 0o755),
+        ("README-MINER.txt", README_LINUX.encode("ascii"), 0o644),
+    ]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / "bbc-pool-miner-linux-x86_64.tar.gz"
+    write_tar_gz(dest, files)
+    return dest
+
+
+def list_members(path: Path) -> None:
+    if path.suffix == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                print(f"{info.file_size:10}  {info.filename}")
+        return
+    with tarfile.open(path, "r:gz") as archive:
+        for info in archive.getmembers():
+            print(f"{info.size:10}  {stat.filemode(stat.S_IFREG | info.mode)}  {info.name}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--os", required=True, choices=("windows", "linux"))
+    parser.add_argument("--bin-dir", required=True, type=Path)
+    parser.add_argument("--out-dir", required=True, type=Path)
+    args = parser.parse_args()
+    if args.os == "windows":
+        dest = pack_windows(args.bin_dir, args.out_dir)
+    else:
+        dest = pack_linux(args.bin_dir, args.out_dir)
+    print(dest)
+    list_members(dest)
+
+
+if __name__ == "__main__":
+    main()

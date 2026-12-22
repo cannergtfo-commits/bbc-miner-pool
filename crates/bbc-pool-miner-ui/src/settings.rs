@@ -1,8 +1,11 @@
 //! Pool-miner UI settings.
 
-use bbc_pool_miner::{DEFAULT_POOL, MinerConfig, sanitize_worker, validate_payout_address};
+use bbc_pool_miner::{
+    DEFAULT_POOL, MinerConfig, engine::MAX_WORKER_LEN, sanitize_worker, validate_payout_address,
+};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Maximum CPU threads.
@@ -37,7 +40,7 @@ impl Default for Settings {
             tls: false,
             tls_ca: None,
             address: String::new(),
-            worker: "cpu0".into(),
+            worker: default_worker_name(),
             backend: "cpu".into(),
             threads: 1,
             device: 0,
@@ -69,12 +72,79 @@ impl Settings {
     }
 }
 
-/// Load settings or defaults.
+/// Load settings.
+///
+/// A missing `settings.json` is a first launch: the pool is
+/// [`DEFAULT_POOL`], the worker name is this machine's hostname (or `rig1`),
+/// and the backend is `opencl` on device 0 when an OpenCL GPU is present.
+/// An existing file is used as saved. A file that cannot be parsed falls back
+/// to [`Settings::default`], which stays on CPU.
 pub fn load(path: &Path) -> Settings {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_with_opencl(path, !bbc_pool_miner::gpu_inventory().opencl.is_empty())
+}
+
+/// [`load`], with OpenCL detection supplied by the caller so startup probes once.
+pub fn load_with_opencl(path: &Path, opencl_gpu: bool) -> Settings {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| Settings::default()),
+        Err(err) if err.kind() == ErrorKind::NotFound => fresh_settings(opencl_gpu),
+        Err(_) => Settings::default(),
+    }
+}
+
+/// First-launch settings. `opencl_gpu` selects the OpenCL backend on device 0.
+fn fresh_settings(opencl_gpu: bool) -> Settings {
+    Settings {
+        backend: if opencl_gpu {
+            "opencl".into()
+        } else {
+            "cpu".into()
+        },
+        device: 0,
+        ..Settings::default()
+    }
+}
+
+/// Worker name for a fresh install: hostname, or `rig1` when that is unusable.
+pub fn default_worker_name() -> String {
+    worker_from_hostname(&hostname_raw())
+}
+
+fn hostname_raw() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn worker_from_hostname(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if out.len() >= MAX_WORKER_LEN {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+            out.push(c);
+        }
+    }
+    if sanitize_worker(&out).is_ok() {
+        out
+    } else {
+        "rig1".to_string()
+    }
 }
 
 /// Persist settings.
@@ -180,6 +250,98 @@ pub struct SettingsPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bbc-pool-miner-ui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults_point_at_the_public_pool() {
+        let settings = Settings::default();
+        assert_eq!(settings.pool, DEFAULT_POOL);
+        assert_eq!(settings.pool, "pool.blazarforce.net:3333");
+        assert_eq!(settings.backend, "cpu");
+        assert_eq!(settings.device, 0);
+        assert_eq!(settings.worker, default_worker_name());
+        assert!(sanitize_worker(&settings.worker).is_ok());
+    }
+
+    #[test]
+    fn worker_name_uses_hostname_or_rig1() {
+        assert_eq!(worker_from_hostname("My Rig!"), "MyRig");
+        assert_eq!(worker_from_hostname("rig-01"), "rig-01");
+        assert_eq!(worker_from_hostname("   "), "rig1");
+        assert_eq!(worker_from_hostname("@@@"), "rig1");
+        assert_eq!(worker_from_hostname(&"a".repeat(40)), "a".repeat(32));
+        assert_eq!(worker_from_hostname("münchen"), "mnchen");
+    }
+
+    #[test]
+    fn first_launch_selects_opencl_only_when_a_gpu_exists() {
+        let cpu = fresh_settings(false);
+        assert_eq!(cpu.backend, "cpu");
+        assert_eq!(cpu.device, 0);
+        assert_eq!(cpu.pool, DEFAULT_POOL);
+
+        let gpu = fresh_settings(true);
+        assert_eq!(gpu.backend, "opencl");
+        assert_eq!(gpu.device, 0);
+        assert_eq!(gpu.pool, DEFAULT_POOL);
+        assert_eq!(gpu.worker, default_worker_name());
+    }
+
+    #[test]
+    fn missing_file_is_first_launch_and_does_not_write() {
+        let dir = scratch("missing");
+        let path = dir.join("settings.json");
+        let loaded = load(&path);
+        let expected = fresh_settings(!bbc_pool_miner::gpu_inventory().opencl.is_empty());
+        assert_eq!(loaded.pool, expected.pool);
+        assert_eq!(loaded.backend, expected.backend);
+        assert_eq!(loaded.device, expected.device);
+        assert_eq!(loaded.worker, expected.worker);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn existing_file_is_not_replaced_by_detection() {
+        let dir = scratch("saved");
+        let path = dir.join("settings.json");
+        let mut saved = Settings {
+            pool: "127.0.0.1:3333".into(),
+            backend: "cpu".into(),
+            worker: "keepme".into(),
+            device: 3,
+            ..Settings::default()
+        };
+        save(&path, &saved).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.pool, "127.0.0.1:3333");
+        assert_eq!(loaded.backend, "cpu");
+        assert_eq!(loaded.worker, "keepme");
+        assert_eq!(loaded.device, 3);
+
+        saved.backend = "opencl".into();
+        saved.device = 0;
+        save(&path, &saved).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.backend, "opencl");
+        assert_eq!(loaded.device, 0);
+    }
+
+    #[test]
+    fn corrupt_file_stays_on_cpu() {
+        let dir = scratch("corrupt");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.backend, "cpu");
+        assert_eq!(loaded.pool, DEFAULT_POOL);
+    }
 
     fn env<'a>(map: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |k| {
