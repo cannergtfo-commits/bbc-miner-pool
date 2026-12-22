@@ -39,6 +39,8 @@ fn test_config(db: PathBuf, payout: &str) -> Config {
         payout_threshold: "1000000000000000".into(),
         dry_run_payouts: true,
         start_difficulty: 1,
+        min_difficulty: 1,
+        max_difficulty: 1u64 << 48,
         vardiff_shares_per_min: 12,
         pplns_window: 2_000,
         payout_contract: None,

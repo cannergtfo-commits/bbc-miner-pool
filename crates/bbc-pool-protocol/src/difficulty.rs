@@ -53,4 +53,14 @@ mod tests {
         assert!(hash_meets_target(hard, easy));
         assert!(!hash_meets_target(easy, hard) || easy == hard);
     }
+
+    #[test]
+    fn high_gpu_difficulty_still_builds_a_target() {
+        let farm = share_target(40_000_000).0;
+        let cap = share_target(1u64 << 48).0;
+        assert!(farm < share_target(1 << 20).0);
+        assert!(cap > U256::ZERO);
+        assert!(cap < farm);
+        assert!(hash_meets_target(cap, farm));
+    }
 }

@@ -119,9 +119,10 @@ impl MineBackend for CpuBackend {
 
 /// Nonces between Stop checks inside one GPU `search`.
 ///
-/// The device library sizes launches to about 100 ms and cannot see the stop flag or a new
-/// share target. Returning here lets the worker drop a stale batch.
-const GPU_STOP_CHUNK: u64 = 1 << 15;
+/// 262,144 nonces is about 30–50 ms on a 5–8 MH/s GPU. The device library cannot see the
+/// stop flag or a new share target, so returning here lets the worker drop a stale batch
+/// and keeps Stop Mining snappy.
+const GPU_STOP_CHUNK: u64 = 1 << 18;
 
 /// OpenCL or CUDA device. Candidates are re-verified with the CPU ProgPoW implementation
 /// the pool uses, so a kernel bug cannot submit an invalid share.
@@ -202,6 +203,12 @@ impl MineBackend for LinkedGpu {
     fn device_label(&self) -> String {
         self.miner.name()
     }
+}
+
+/// GPU stop-check stride, exposed for tests.
+#[cfg(test)]
+pub fn gpu_stop_chunk() -> u64 {
+    GPU_STOP_CHUNK
 }
 
 /// GPUs the UI can offer. `*_linked` is whether this binary was built with the backend.
@@ -325,7 +332,7 @@ mod tests {
     #[test]
     fn share_target_prefilter_tracks_difficulty() {
         let easy = bbc_pool_protocol::share_target(1).0;
-        let hard = bbc_pool_protocol::share_target(1 << 20).0;
+        let hard = bbc_pool_protocol::share_target(1 << 48).0;
         let easy_hi = host::target_hi64(&easy.to_be_bytes::<32>());
         let hard_hi = host::target_hi64(&hard.to_be_bytes::<32>());
         assert!(easy_hi > hard_hi);

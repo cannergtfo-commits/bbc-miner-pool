@@ -34,9 +34,15 @@ pub struct Config {
     /// Dry-run payouts (do not broadcast).
     #[serde(default = "default_true")]
     pub dry_run_payouts: bool,
-    /// Starting share difficulty.
+    /// Starting share difficulty for a worker the pool has not seen.
     #[serde(default = "default_diff")]
     pub start_difficulty: u64,
+    /// Lowest vardiff difficulty.
+    #[serde(default = "default_min_diff")]
+    pub min_difficulty: u64,
+    /// Highest vardiff difficulty. Doubling is clamped so this never overflows `u64`.
+    #[serde(default = "default_max_diff")]
+    pub max_difficulty: u64,
     /// Target accepted shares per worker per minute (vardiff).
     #[serde(default = "default_vardiff")]
     pub vardiff_shares_per_min: u64,
@@ -95,7 +101,13 @@ fn default_true() -> bool {
     true
 }
 fn default_diff() -> u64 {
-    1
+    crate::vardiff::DEFAULT_START_DIFFICULTY
+}
+fn default_min_diff() -> u64 {
+    crate::vardiff::DEFAULT_MIN_DIFFICULTY
+}
+fn default_max_diff() -> u64 {
+    crate::vardiff::DEFAULT_MAX_DIFFICULTY
 }
 fn default_vardiff() -> u64 {
     12
@@ -167,6 +179,60 @@ impl Config {
         if self.stats_miner_limit == 0 || self.stats_miner_limit > 500 {
             return Err("stats_miner_limit must be between 1 and 500".into());
         }
+        if self.min_difficulty == 0 {
+            self.min_difficulty = 1;
+        }
+        if self.max_difficulty == 0 {
+            self.max_difficulty = crate::vardiff::DEFAULT_MAX_DIFFICULTY;
+        }
+        if self.max_difficulty > crate::vardiff::MAX_DIFFICULTY_LIMIT {
+            self.max_difficulty = crate::vardiff::MAX_DIFFICULTY_LIMIT;
+        }
+        if self.max_difficulty < self.min_difficulty {
+            return Err("max_difficulty must be at least min_difficulty".into());
+        }
+        if self.start_difficulty == 0 {
+            self.start_difficulty = 1;
+        }
+        self.start_difficulty = crate::vardiff::clamp_difficulty(
+            self.start_difficulty,
+            self.min_difficulty,
+            self.max_difficulty,
+        );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_difficulty_fields_use_gpu_scale_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+            payout_address = "bbc1qexample"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.start_difficulty,
+            crate::vardiff::DEFAULT_START_DIFFICULTY
+        );
+        assert_eq!(cfg.min_difficulty, 1);
+        assert_eq!(cfg.max_difficulty, 1u64 << 48);
+    }
+
+    #[test]
+    fn explicit_start_difficulty_is_kept() {
+        let cfg: Config = toml::from_str(
+            r#"
+            payout_address = "bbc1qexample"
+            start_difficulty = 1
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.start_difficulty, 1);
+        assert_eq!(cfg.max_difficulty, 1u64 << 48);
     }
 }

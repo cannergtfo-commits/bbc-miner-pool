@@ -270,6 +270,20 @@ impl Store {
         self.conn.lock().map_err(|_| "db lock poisoned".into())
     }
 
+    /// Last saved vardiff difficulty for `address`, if the worker row exists.
+    pub fn worker_difficulty(&self, address: &str) -> Result<Option<u64>, String> {
+        let c = self.lock()?;
+        let v: Option<i64> = c
+            .query_row(
+                "SELECT difficulty FROM workers WHERE address=?1",
+                params![address],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(v.and_then(|d| u64::try_from(d).ok()).filter(|d| *d > 0))
+    }
+
     /// Upsert a worker.
     pub fn touch_worker(&self, address: &str, difficulty: u64, now: u64) -> Result<(), String> {
         let c = self.lock()?;
@@ -1362,6 +1376,18 @@ mod tests {
             .unwrap();
         assert_eq!(id, 1);
         assert_eq!(s.peek_batch_id().unwrap(), 2);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn worker_difficulty_round_trips_gpu_scale_values() {
+        let dir = tmp("worker-diff");
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.worker_difficulty("bbc1a").unwrap(), None);
+        s.insert_share("bbc1a", "t", 1, 40_000_000, 1, 10).unwrap();
+        assert_eq!(s.worker_difficulty("bbc1a").unwrap(), Some(40_000_000));
+        s.touch_worker("bbc1a", 1u64 << 48, 11).unwrap();
+        assert_eq!(s.worker_difficulty("bbc1a").unwrap(), Some(1u64 << 48));
         let _ = std::fs::remove_file(&dir);
     }
 

@@ -24,5 +24,6 @@ pub use bbc_miner_gpu::host::{DLL_HARDEN_FAILED, harden_dll_search};
 pub use engine::Telemetry;
 pub use engine::{
     DEFAULT_BATCH, DEFAULT_POOL, MinerConfig, MinerEvent, MinerSnapshot, SessionControl,
-    clean_text, run_session, sanitize_worker, validate_payout_address, validate_pool_addr,
+    SessionRuntime, clean_text, run_session, sanitize_worker, validate_payout_address,
+    validate_pool_addr,
 };
