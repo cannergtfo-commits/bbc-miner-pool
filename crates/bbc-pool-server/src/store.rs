@@ -946,6 +946,50 @@ impl Store {
         Ok(v as u64)
     }
 
+    /// Number of shares recorded at or after `since`.
+    pub fn shares_count_since(&self, since: u64) -> Result<u64, String> {
+        let c = self.lock()?;
+        let v: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM shares WHERE ts >= ?1",
+                params![since as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(v as u64)
+    }
+
+    /// Blocks found by this pool, excluding orphaned blocks.
+    pub fn found_block_count(&self) -> Result<u64, String> {
+        let c = self.lock()?;
+        let v: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM blocks WHERE status != 'orphaned'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(v as u64)
+    }
+
+    /// Sum of confirmed payouts to all miners, in base units (1 BBC = 10^18).
+    pub fn total_paid_base_units(&self) -> Result<u128, String> {
+        let c = self.lock()?;
+        let mut stmt = c
+            .prepare("SELECT paid FROM balances")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut total: u128 = 0;
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            let v: u128 = raw.trim().parse().map_err(|_| "bad paid amount")?;
+            total = total.checked_add(v).ok_or("paid total overflow")?;
+        }
+        Ok(total)
+    }
+
     /// Drop old shares while retaining the newest `keep` rows.
     pub fn prune_shares(&self, older_than: u64, keep: u64) -> Result<(), String> {
         let c = self.lock()?;

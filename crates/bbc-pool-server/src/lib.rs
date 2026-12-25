@@ -412,6 +412,121 @@ impl Pool {
         serde_json::to_value(row).map_err(|e| e.to_string())
     }
 
+    /// MiningCore-compatible pool listing for trackers such as MiningPoolStats
+    /// (`GET /api/pools`). Every number comes from live pool or node state.
+    pub fn pools_json(&self) -> Result<Value, String> {
+        let window = HASHRATE_WINDOW_SECS;
+        let since = Self::now().saturating_sub(window);
+        let diff_sum = self.store.difficulty_since(since)?;
+        // Same estimate as `/api/stats`: share difficulty d is about the expected hashes.
+        let pool_hashrate = diff_sum / window.max(1);
+        let shares = self.store.shares_count_since(since)?;
+        let shares_per_second = shares as f64 / window.max(1) as f64;
+        let connected = self.store.active_workers(Self::now().saturating_sub(300))?;
+        let total_blocks = self.store.found_block_count()?;
+        let total_paid = base_units_to_bbc(self.store.total_paid_base_units()?);
+
+        let work = self.current_work();
+        // A template's height is tip + 1.
+        let tip_height = work.as_ref().map(|w| w.height.saturating_sub(1));
+        let net_difficulty = work.as_ref().and_then(|w| difficulty_from_target(w.target));
+
+        // Network hashrate = difficulty / average block time over recent blocks,
+        // the same definition the explorer uses. Null when it cannot be measured.
+        let mut network_hashrate: Option<f64> = None;
+        let mut avg_block_time: Option<f64> = None;
+        if let (Some(tip), Some(d)) = (tip_height, net_difficulty)
+            && let Some(avg) = self.recent_avg_block_time(tip, NETWORK_WINDOW_BLOCKS)
+        {
+            avg_block_time = Some(avg);
+            if avg > 0.0 {
+                network_hashrate = Some(d / avg);
+            }
+        }
+
+        let gpu_port = port_number(&self.gpu_endpoint(), DEFAULT_GPU_PORT);
+        let vardiff = json!({
+            "minDiff": self.cfg.min_difficulty,
+            "maxDiff": self.cfg.max_difficulty,
+        });
+        let mut ports = serde_json::Map::new();
+        ports.insert(
+            gpu_port.to_string(),
+            json!({
+                "name": "GPU",
+                "difficulty": self.cfg.start_difficulty,
+                "varDiff": vardiff,
+            }),
+        );
+        if let Some(cpu) = self.cpu_endpoint() {
+            let cpu_port = port_number(&cpu, DEFAULT_CPU_PORT);
+            ports.insert(
+                cpu_port.to_string(),
+                json!({
+                    "name": "CPU / AI Agents",
+                    "difficulty": self.cfg.cpu_start_difficulty,
+                    "varDiff": vardiff,
+                }),
+            );
+        }
+
+        let threshold: u128 = self.cfg.payout_threshold.trim().parse().unwrap_or(0);
+        let pool = json!({
+            "id": "bbc1",
+            "coin": {
+                "type": "BBC",
+                "name": "Blazar Bot Chain",
+                "family": "progpow",
+                "algorithm": "ProgPoW",
+            },
+            "ports": Value::Object(ports),
+            "paymentProcessing": {
+                "enabled": !self.cfg.dry_run_payouts,
+                "minimumPayment": base_units_to_bbc(threshold),
+                "payoutScheme": "PPLNS",
+            },
+            "poolFeePercent": 0,
+            "poolStats": {
+                "connectedMiners": connected,
+                "poolHashrate": pool_hashrate,
+                "poolHashRate": pool_hashrate,
+                "sharesPerSecond": shares_per_second,
+                "hashrateWindowSeconds": window,
+            },
+            "networkStats": {
+                "networkHashrate": network_hashrate,
+                "networkHashRate": network_hashrate,
+                "networkDifficulty": net_difficulty,
+                "blockHeight": tip_height,
+                "averageBlockTimeSeconds": avg_block_time,
+            },
+            "totalBlocks": total_blocks,
+            "totalPaid": total_paid,
+            "status": crate::http::STATUS_BADGE,
+        });
+        Ok(json!({ "pools": [pool] }))
+    }
+
+    /// Average seconds per block over the last `span` blocks ending at `tip`.
+    fn recent_avg_block_time(&self, tip: u64, span: u64) -> Option<f64> {
+        if tip == 0 || span == 0 {
+            return None;
+        }
+        let start = tip.saturating_sub(span).max(1);
+        if start >= tip {
+            return None;
+        }
+        let newest = self.rpc.get_block(json!(tip)).ok()?;
+        let oldest = self.rpc.get_block(json!(start)).ok()?;
+        let t_new = newest.get("timestamp").and_then(Value::as_u64)?;
+        let t_old = oldest.get("timestamp").and_then(Value::as_u64)?;
+        let dt = t_new.checked_sub(t_old)?;
+        if dt == 0 {
+            return None;
+        }
+        Some(dt as f64 / (tip - start) as f64)
+    }
+
     /// Store handle for payouts.
     pub fn store(&self) -> &Store {
         &self.store
@@ -436,6 +551,25 @@ impl Pool {
         self.seen.lock().map_err(|_| "seen lock")?.clear();
         Ok(())
     }
+}
+
+/// Blocks used to average network block time for `/api/pools`.
+const NETWORK_WINDOW_BLOCKS: u64 = 60;
+
+/// Base units (18 decimals) to BBC as a JSON number.
+fn base_units_to_bbc(v: u128) -> f64 {
+    v as f64 / 1e18
+}
+
+/// Network difficulty (expected hashes per block) from a target:
+/// `floor((2^256 - 1) / target)`, matching the share-difficulty definition.
+fn difficulty_from_target(target: bbc_types::U256) -> Option<f64> {
+    if target.is_zero() {
+        return None;
+    }
+    let d = bbc_types::U256::MAX / target;
+    let s = d.to_string();
+    s.parse::<f64>().ok()
 }
 
 /// `host:port` advertised to miners. Port `0` (ephemeral bind) falls back to `fallback_port`.

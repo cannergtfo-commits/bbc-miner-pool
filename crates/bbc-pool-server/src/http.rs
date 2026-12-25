@@ -33,6 +33,7 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/favicon.svg", get(favicon))
         .route("/stats", get(stats))
         .route("/api/stats", get(stats))
+        .route("/api/pools", get(pools))
         .route("/api/ports", get(ports))
         .route("/llms.txt", get(llms_txt))
         .route("/health", get(|| async { "ok" }))
@@ -60,6 +61,13 @@ async fn stats(State(pool): State<Arc<Pool>>) -> Response {
     match pool.stats_json() {
         Ok(v) => bounded_json(StatusCode::OK, v),
         Err(e) => bounded_json(StatusCode::OK, json!({ "error": e })),
+    }
+}
+
+async fn pools(State(pool): State<Arc<Pool>>) -> Response {
+    match pool.pools_json() {
+        Ok(v) => bounded_json(StatusCode::OK, v),
+        Err(e) => bounded_json(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     }
 }
 
