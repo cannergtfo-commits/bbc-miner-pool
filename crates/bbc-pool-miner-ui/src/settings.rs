@@ -1,7 +1,8 @@
 //! Pool-miner UI settings.
 
 use bbc_pool_miner::{
-    DEFAULT_CPU_POOL, DEFAULT_POOL, MinerConfig, engine::MAX_WORKER_LEN, sanitize_worker,
+    DEFAULT_CPU_POOL, DEFAULT_POOL, DEFAULT_USAGE, MinerConfig, MinerPrefs, clamp_usage,
+    engine::MAX_WORKER_LEN, parse_usage, prefs_path, sanitize_worker, save_prefs,
     validate_payout_address,
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,10 @@ pub struct Settings {
     pub threads: usize,
     /// GPU device index.
     pub device: usize,
+    /// GPU usage percent (10-100).
+    pub gpu_usage: u8,
+    /// CPU usage percent (10-100).
+    pub cpu_usage: u8,
 }
 
 impl Default for Settings {
@@ -45,6 +50,8 @@ impl Default for Settings {
             backend: "cpu".into(),
             threads: 1,
             device: 0,
+            gpu_usage: DEFAULT_USAGE,
+            cpu_usage: DEFAULT_USAGE,
         }
     }
 }
@@ -62,6 +69,8 @@ impl Settings {
             tls: self.tls,
             tls_ca: self.tls_ca.clone(),
             batch: 32,
+            gpu_usage: clamp_usage(u32::from(self.gpu_usage)),
+            cpu_usage: clamp_usage(u32::from(self.cpu_usage)),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -88,9 +97,19 @@ pub fn load(path: &Path) -> Settings {
 /// [`load`], with OpenCL detection supplied by the caller so startup probes once.
 pub fn load_with_opencl(path: &Path, opencl_gpu: bool) -> Settings {
     match std::fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| Settings::default()),
+        Ok(raw) => serde_json::from_str::<Settings>(&raw)
+            .unwrap_or_else(|_| Settings::default())
+            .sanitized(),
         Err(err) if err.kind() == ErrorKind::NotFound => fresh_settings(opencl_gpu),
         Err(_) => Settings::default(),
+    }
+}
+
+impl Settings {
+    fn sanitized(mut self) -> Self {
+        self.gpu_usage = clamp_usage(u32::from(self.gpu_usage));
+        self.cpu_usage = clamp_usage(u32::from(self.cpu_usage));
+        self
     }
 }
 
@@ -160,7 +179,17 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(path, raw).map_err(|e| e.to_string())
+    std::fs::write(path, raw).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        let _ = save_prefs(
+            &prefs_path(dir),
+            &MinerPrefs {
+                gpu_usage: clamp_usage(u32::from(settings.gpu_usage)),
+                cpu_usage: clamp_usage(u32::from(settings.cpu_usage)),
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Settings directory from an environment lookup.
@@ -231,7 +260,26 @@ pub fn apply_patch(cur: &mut Settings, patch: &SettingsPatch) -> Result<(), Stri
         }
         cur.device = device;
     }
+    if let Some(gpu_usage) = patch.gpu_usage {
+        cur.gpu_usage = parse_usage(u32::from(gpu_usage))?;
+    }
+    if let Some(cpu_usage) = patch.cpu_usage {
+        cur.cpu_usage = parse_usage(u32::from(cpu_usage))?;
+    }
     Ok(())
+}
+
+/// True when a patch only touches live usage fields.
+pub fn patch_is_live_usage(patch: &SettingsPatch) -> bool {
+    let usage = patch.gpu_usage.is_some() || patch.cpu_usage.is_some();
+    usage
+        && patch.pool.is_none()
+        && patch.tls.is_none()
+        && patch.address.is_none()
+        && patch.worker.is_none()
+        && patch.backend.is_none()
+        && patch.threads.is_none()
+        && patch.device.is_none()
 }
 
 /// Partial settings body.
@@ -252,6 +300,10 @@ pub struct SettingsPatch {
     pub threads: Option<usize>,
     /// Device.
     pub device: Option<usize>,
+    /// GPU usage percent.
+    pub gpu_usage: Option<u8>,
+    /// CPU usage percent.
+    pub cpu_usage: Option<u8>,
 }
 
 #[cfg(test)]
@@ -273,6 +325,8 @@ mod tests {
         assert_eq!(settings.pool, "pool.blazarforce.net:3333");
         assert_eq!(settings.backend, "cpu");
         assert_eq!(settings.device, 0);
+        assert_eq!(settings.gpu_usage, 100);
+        assert_eq!(settings.cpu_usage, 100);
         assert_eq!(settings.worker, default_worker_name());
         assert!(sanitize_worker(&settings.worker).is_ok());
     }
@@ -339,6 +393,36 @@ mod tests {
         let loaded = load(&path);
         assert_eq!(loaded.backend, "opencl");
         assert_eq!(loaded.device, 0);
+    }
+
+    #[test]
+    fn usage_settings_persist_and_reject_out_of_range() {
+        let dir = scratch("usage");
+        let path = dir.join("settings.json");
+        let mut saved = Settings {
+            gpu_usage: 65,
+            cpu_usage: 30,
+            ..Settings::default()
+        };
+        save(&path, &saved).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.gpu_usage, 65);
+        assert_eq!(loaded.cpu_usage, 30);
+        let prefs = bbc_pool_miner::load_prefs(&bbc_pool_miner::prefs_path(&dir));
+        assert_eq!(prefs.gpu_usage, 65);
+        assert_eq!(prefs.cpu_usage, 30);
+
+        let mut patch = SettingsPatch {
+            gpu_usage: Some(9),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_patch(&mut saved, &patch).is_err());
+        patch.gpu_usage = Some(30);
+        apply_patch(&mut saved, &patch).unwrap();
+        assert_eq!(saved.gpu_usage, 30);
+        assert!(patch_is_live_usage(&patch));
+        patch.threads = Some(2);
+        assert!(!patch_is_live_usage(&patch));
     }
 
     #[test]

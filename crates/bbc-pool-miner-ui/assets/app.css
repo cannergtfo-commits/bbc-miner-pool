@@ -42,10 +42,13 @@ h3{margin:0 0 6px;font-size:14px}
 .btn.primary{background:linear-gradient(90deg,var(--a),#5b8cff);border:none;font-weight:600}
 .btn.xl{font-size:19px;padding:16px 38px;border-radius:14px;box-shadow:0 8px 30px rgba(124,92,255,.35)}
 .btn.stop{background:linear-gradient(90deg,#ff5d73,#ff8a5d)}
+.btn.pause{background:linear-gradient(90deg,#ffb84d,#ffe08a);color:#1a1408;border:none;font-weight:600}
 .btn.small{padding:5px 12px;font-size:13px}
 .btn.ghost{background:transparent;margin-top:12px}
 .hint{color:var(--muted);font-size:13px;margin-top:6px;overflow-wrap:anywhere}
-#threadsval{white-space:nowrap;min-width:110px;text-align:right}
+#threadsval,#gpuusageval,#cpuusageval{white-space:nowrap;min-width:110px;text-align:right}
+.seg.presets{margin-top:8px}
+.seg.presets button{min-width:72px;padding:7px 8px;font-size:13px}
 .grid{display:grid;gap:14px}
 .grid.stats{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
 .grid.two{grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr))}

@@ -16,6 +16,7 @@
 pub mod backend;
 pub mod engine;
 pub mod tls;
+pub mod usage;
 
 pub use backend::{
     CpuBackend, GpuInventory, MineBackend, backend_from_name, gpu_inventory, nonce_in_range,
@@ -26,4 +27,9 @@ pub use engine::{
     DEFAULT_BATCH, DEFAULT_CPU_POOL, DEFAULT_POOL, MinerConfig, MinerEvent, MinerSnapshot,
     SessionControl, SessionRuntime, clean_text, run_session, sanitize_worker,
     validate_payout_address, validate_pool_addr,
+};
+pub use usage::{
+    DEFAULT_USAGE, MAX_USAGE, MIN_USAGE, MinerPrefs, PRESET_BALANCED, PRESET_FULL, PRESET_LIGHT,
+    clamp_usage, default_data_dir, idle_after_work, load_prefs, parse_usage, prefs_path,
+    save_prefs, scaled_cpu_batch, scaled_gpu_batch,
 };
