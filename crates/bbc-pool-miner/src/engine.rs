@@ -5,6 +5,9 @@ use crate::backend::{
     mainnet_verifier, verify_gpu_nonce,
 };
 use crate::tls::{client_config, pool_host};
+use crate::usage::{
+    DEFAULT_USAGE, clamp_usage, idle_after_work, parse_usage, scaled_cpu_batch, scaled_gpu_batch,
+};
 use bbc_crypto::Hash32;
 use bbc_pool_protocol::difficulty::{hash_meets_target, parse_target_hex, share_target};
 use bbc_pool_protocol::stratum::{JobNotify, StratumRequest, encode_line};
@@ -84,6 +87,10 @@ pub struct MinerConfig {
     pub tls_ca: Option<std::path::PathBuf>,
     /// Nonces hashed per inner loop.
     pub batch: u64,
+    /// GPU usage percent (`10..=100`). Live-adjustable while mining.
+    pub gpu_usage: u8,
+    /// CPU usage percent (`10..=100`). Live-adjustable while mining.
+    pub cpu_usage: u8,
 }
 
 impl Default for MinerConfig {
@@ -98,6 +105,8 @@ impl Default for MinerConfig {
             tls: false,
             tls_ca: None,
             batch: DEFAULT_BATCH,
+            gpu_usage: DEFAULT_USAGE,
+            cpu_usage: DEFAULT_USAGE,
         }
     }
 }
@@ -118,6 +127,8 @@ impl MinerConfig {
         if self.batch == 0 || self.batch > 4096 {
             return Err("batch must be between 1 and 4096".into());
         }
+        parse_usage(u32::from(self.gpu_usage))?;
+        parse_usage(u32::from(self.cpu_usage))?;
         Ok(())
     }
 }
@@ -127,6 +138,14 @@ struct ControlInner {
     stop: AtomicBool,
     /// Set only when the user (or the UI) asked to stop.
     user_stop: AtomicBool,
+    /// Pause hashing without dropping the Stratum connection.
+    paused: AtomicBool,
+    /// Live GPU usage percent.
+    gpu_usage: std::sync::atomic::AtomicU8,
+    /// Live CPU usage percent.
+    cpu_usage: std::sync::atomic::AtomicU8,
+    /// Bumped on pause, usage, job, or difficulty so paced sleeps wake immediately.
+    work_epoch: AtomicU64,
     parker: Mutex<()>,
     wake: Condvar,
     /// Clone of the live stratum socket. `shutdown` on it unblocks a read on the original,
@@ -166,6 +185,10 @@ impl SessionControl {
             inner: Arc::new(ControlInner {
                 stop: AtomicBool::new(false),
                 user_stop: AtomicBool::new(false),
+                paused: AtomicBool::new(false),
+                gpu_usage: std::sync::atomic::AtomicU8::new(DEFAULT_USAGE),
+                cpu_usage: std::sync::atomic::AtomicU8::new(DEFAULT_USAGE),
+                work_epoch: AtomicU64::new(0),
                 parker: Mutex::new(()),
                 wake: Condvar::new(),
                 stream: Mutex::new(None),
@@ -194,9 +217,63 @@ impl SessionControl {
         &self.inner.stop
     }
 
-    /// Unblock workers after a fatal error without marking the stop as a user stop.
-    fn unwind(&self) {
-        self.inner.stop.store(true, Ordering::SeqCst);
+    /// Apply the starting usage from `cfg`.
+    pub fn apply_config(&self, cfg: &MinerConfig) {
+        self.set_gpu_usage(cfg.gpu_usage);
+        self.set_cpu_usage(cfg.cpu_usage);
+    }
+
+    /// Pause hashing. The Stratum session stays connected.
+    pub fn pause(&self) {
+        self.inner.paused.store(true, Ordering::SeqCst);
+        self.notify_work();
+    }
+
+    /// Resume hashing after [`Self::pause`].
+    pub fn resume(&self) {
+        self.inner.paused.store(false, Ordering::SeqCst);
+        self.notify_work();
+    }
+
+    /// Whether hashing is paused.
+    pub fn paused(&self) -> bool {
+        self.inner.paused.load(Ordering::SeqCst)
+    }
+
+    /// Live GPU usage percent.
+    pub fn gpu_usage(&self) -> u8 {
+        clamp_usage(u32::from(self.inner.gpu_usage.load(Ordering::SeqCst)))
+    }
+
+    /// Live CPU usage percent.
+    pub fn cpu_usage(&self) -> u8 {
+        clamp_usage(u32::from(self.inner.cpu_usage.load(Ordering::SeqCst)))
+    }
+
+    /// Change GPU usage without restarting. Wakes paced sleeps.
+    pub fn set_gpu_usage(&self, usage: u8) {
+        self.inner
+            .gpu_usage
+            .store(clamp_usage(u32::from(usage)), Ordering::SeqCst);
+        self.notify_work();
+    }
+
+    /// Change CPU usage without restarting. Wakes paced sleeps.
+    pub fn set_cpu_usage(&self, usage: u8) {
+        self.inner
+            .cpu_usage
+            .store(clamp_usage(u32::from(usage)), Ordering::SeqCst);
+        self.notify_work();
+    }
+
+    /// Current work epoch. Sleepers snapshot this and wake when it moves.
+    pub fn work_epoch(&self) -> u64 {
+        self.inner.work_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Wake workers waiting on a duty-cycle sleep, pause, or idle job poll.
+    pub fn notify_work(&self) {
+        self.inner.work_epoch.fetch_add(1, Ordering::SeqCst);
         let guard = self
             .inner
             .parker
@@ -204,6 +281,13 @@ impl SessionControl {
             .unwrap_or_else(PoisonError::into_inner);
         self.inner.wake.notify_all();
         drop(guard);
+    }
+
+    /// Unblock workers after a fatal error without marking the stop as a user stop.
+    fn unwind(&self) {
+        self.inner.stop.store(true, Ordering::SeqCst);
+        self.inner.paused.store(false, Ordering::SeqCst);
+        self.notify_work();
         self.shutdown_stream();
     }
 
@@ -218,6 +302,38 @@ impl SessionControl {
         loop {
             if self.inner.stop.load(Ordering::SeqCst) {
                 return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .inner
+                .wake
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+    }
+
+    /// Sleep until `dur` elapses, stop is requested, or the work epoch moves.
+    ///
+    /// Returns `true` when stopped. A new job, live usage change, pause, or resume
+    /// returns `false` immediately so the worker does not mine a stale slice.
+    pub fn wait_interruptible(&self, dur: Duration) -> bool {
+        let deadline = Instant::now() + dur;
+        let mut guard = self
+            .inner
+            .parker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let start_epoch = self.work_epoch();
+        loop {
+            if self.inner.stop.load(Ordering::SeqCst) {
+                return true;
+            }
+            if self.work_epoch() != start_epoch {
+                return false;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -324,6 +440,12 @@ pub struct MinerSnapshot {
     pub threads: usize,
     /// Device index.
     pub device: usize,
+    /// Active GPU usage percent.
+    pub gpu_usage: u8,
+    /// Active CPU usage percent.
+    pub cpu_usage: u8,
+    /// Hashing paused; Stratum stays connected.
+    pub paused: bool,
     /// Current hashrate (H/s).
     pub hashrate: f64,
     /// Accepted shares.
@@ -449,6 +571,9 @@ impl Live {
                 backend: cfg.backend.clone(),
                 threads: cfg.threads,
                 device: cfg.device,
+                gpu_usage: clamp_usage(u32::from(cfg.gpu_usage)),
+                cpu_usage: clamp_usage(u32::from(cfg.cpu_usage)),
+                paused: false,
                 difficulty: 1,
                 ..MinerSnapshot::default()
             },
@@ -513,6 +638,9 @@ impl Telemetry {
             if state != "mining" {
                 l.snap.hashrate = 0.0;
             }
+            if state != "paused" {
+                l.snap.paused = false;
+            }
         });
     }
 
@@ -544,6 +672,42 @@ impl Telemetry {
         let msg = format!("Disconnected: {reason}. Reconnecting…");
         self.set_state("connecting", "Reconnecting to the pool…");
         self.log("warn", "status", &msg);
+    }
+
+    /// Live usage changed while the session is running.
+    pub fn note_usage(&self, gpu_usage: u8, cpu_usage: u8) {
+        self.with(|l| {
+            l.snap.gpu_usage = clamp_usage(u32::from(gpu_usage));
+            l.snap.cpu_usage = clamp_usage(u32::from(cpu_usage));
+            let gpu = l.snap.backend != "cpu";
+            let usage = if gpu {
+                l.snap.gpu_usage
+            } else {
+                l.snap.cpu_usage
+            };
+            l.log(
+                "info",
+                "status",
+                &format!("{} usage set to {usage}%.", if gpu { "GPU" } else { "CPU" }),
+            );
+        });
+    }
+
+    /// Pause or resume hashing without dropping the pool connection.
+    pub fn note_pause(&self, paused: bool) {
+        self.with(|l| {
+            l.snap.paused = paused;
+            if paused {
+                l.snap.state = "paused".into();
+                l.snap.status = "Paused".into();
+                l.snap.hashrate = 0.0;
+                l.log("info", "status", "Mining paused.");
+            } else if l.snap.state == "paused" {
+                l.snap.state = "mining".into();
+                l.snap.status = "Resumed. Waiting for work…".into();
+                l.log("ok", "status", "Mining resumed.");
+            }
+        });
     }
 
     /// Session has left the mining loop.
@@ -583,6 +747,12 @@ impl SessionRuntime {
             control.unwind();
             return Err(e);
         }
+        control.apply_config(cfg);
+        telemetry.with(|l| {
+            l.snap.gpu_usage = control.gpu_usage();
+            l.snap.cpu_usage = control.cpu_usage();
+            l.snap.paused = control.paused();
+        });
         let gpu = if cfg.backend == "cpu" {
             None
         } else {
@@ -592,10 +762,11 @@ impl SessionRuntime {
                         "info",
                         "status",
                         &format!(
-                            "Using {} device {} ({}). The first job builds the epoch DAG on the GPU.",
+                            "Using {} device {} ({}). GPU usage {}%. The first job builds the epoch DAG on the GPU.",
                             cfg.backend,
                             cfg.device,
-                            gpu.device_label()
+                            gpu.device_label(),
+                            control.gpu_usage()
                         ),
                     );
                     Some(gpu)
@@ -664,6 +835,15 @@ impl SessionRuntime {
                     return Err(e);
                 }
             };
+            telemetry.log(
+                "info",
+                "status",
+                &format!(
+                    "Using CPU with {} thread(s). CPU usage {}%.",
+                    cfg.threads.max(1),
+                    control.cpu_usage()
+                ),
+            );
             let threads = cfg.threads.max(1);
             for index in 0..threads {
                 let cpu = cpu.clone();
@@ -759,6 +939,7 @@ impl SessionRuntime {
                 }
                 SessionExit::Retry(msg) => {
                     clear_work(&self.shared.state, &self.shared.found);
+                    control.notify_work();
                     Err(msg)
                 }
             }
@@ -1044,7 +1225,9 @@ fn run_connected<S: Read + Write>(
         loop {
             match read_line_opt(&mut writer, &mut reader_buf) {
                 Ok(Some(line)) => {
-                    if let Err(e) = handle_line(&line, &shared.state, &shared.found, telemetry) {
+                    if let Err(e) =
+                        handle_line(&line, &shared.state, &shared.found, telemetry, control)
+                    {
                         return io_to_exit(control, &shared.fatal, e);
                     }
                 }
@@ -1124,17 +1307,44 @@ fn run_connected<S: Read + Write>(
                 (g.difficulty, g.job.clone(), g.accepted, g.rejected, g.stale)
             };
             telemetry.with(|l| {
-                l.snap.hashrate = rate;
+                l.snap.gpu_usage = control.gpu_usage();
+                l.snap.cpu_usage = control.cpu_usage();
+                l.snap.paused = control.paused();
                 l.snap.difficulty = diff;
                 l.snap.accepted = acc;
                 l.snap.rejected = rej;
                 l.snap.stale = stale;
                 l.snap.uptime_secs = shared.started.elapsed().as_secs();
-                if let Some(j) = job {
-                    l.snap.height = Some(j.height);
-                    l.snap.job_id = Some(j.job_id);
-                    l.snap.status = format!("Mining · block {}", l.snap.height.unwrap_or(0));
-                    l.snap.state = "mining".into();
+                if control.paused() {
+                    l.snap.hashrate = 0.0;
+                    l.snap.state = "paused".into();
+                    l.snap.status = format!(
+                        "Paused · {} usage {}%",
+                        if cfg.backend == "cpu" { "CPU" } else { "GPU" },
+                        if cfg.backend == "cpu" {
+                            control.cpu_usage()
+                        } else {
+                            control.gpu_usage()
+                        }
+                    );
+                } else {
+                    l.snap.hashrate = rate;
+                    if let Some(j) = job {
+                        l.snap.height = Some(j.height);
+                        l.snap.job_id = Some(j.job_id);
+                        let usage = if cfg.backend == "cpu" {
+                            control.cpu_usage()
+                        } else {
+                            control.gpu_usage()
+                        };
+                        l.snap.status = format!(
+                            "Mining · block {} · {} {}%",
+                            l.snap.height.unwrap_or(0),
+                            if cfg.backend == "cpu" { "CPU" } else { "GPU" },
+                            usage
+                        );
+                        l.snap.state = "mining".into();
+                    }
                 }
             });
         }
@@ -1314,13 +1524,20 @@ fn worker_loop(
 ) {
     let mut cursor = 0u64;
     let mut last_job = String::new();
+    let gpu = fatal_on_error;
     while !control.stopped() {
+        if control.paused() {
+            if control.wait_interruptible(Duration::from_millis(200)) {
+                break;
+            }
+            continue;
+        }
         let (job, difficulty) = {
             let g = state.lock().unwrap_or_else(PoisonError::into_inner);
             (g.job.clone(), g.difficulty)
         };
         let Some(j) = job else {
-            if control.wait_for_stop(Duration::from_millis(20)) {
+            if control.wait_interruptible(Duration::from_millis(20)) {
                 break;
             }
             continue;
@@ -1354,10 +1571,21 @@ fn worker_loop(
             cursor = slice.0;
         }
         let remain = slice.0.saturating_add(slice.1).saturating_sub(cursor);
-        let n = batch.min(remain).max(1);
+        let usage = if gpu {
+            control.gpu_usage()
+        } else {
+            control.cpu_usage()
+        };
+        let live_batch = if gpu {
+            scaled_gpu_batch(batch, usage)
+        } else {
+            scaled_cpu_batch(batch, usage)
+        };
+        let n = live_batch.min(remain).max(1);
         let mut left = n;
         let mut at = cursor;
-        while left > 0 && !control.stopped() {
+        let work_started = Instant::now();
+        while left > 0 && !control.stopped() && !control.paused() {
             let (job_now, diff_now) = {
                 let g = state.lock().unwrap_or_else(PoisonError::into_inner);
                 (g.job.clone(), g.difficulty)
@@ -1367,11 +1595,7 @@ fn worker_loop(
             {
                 break;
             }
-            let step = if fatal_on_error {
-                GPU_CHECK_CHUNK.min(left)
-            } else {
-                left
-            };
+            let step = if gpu { GPU_CHECK_CHUNK.min(left) } else { left };
             let search_start = at;
             match backend.search(&pre, j.height, at, step, target, control.stop_flag()) {
                 Ok(cands) => {
@@ -1445,6 +1669,12 @@ fn worker_loop(
                 }
             }
         }
+        if usage < 100 && !control.stopped() && !control.paused() {
+            let idle = idle_after_work(work_started.elapsed(), usage);
+            if !idle.is_zero() && control.wait_interruptible(idle) {
+                break;
+            }
+        }
     }
 }
 
@@ -1470,6 +1700,7 @@ fn handle_line(
     state: &Arc<Mutex<JobState>>,
     found: &Arc<Mutex<Vec<Hit>>>,
     telemetry: &Telemetry,
+    control: &SessionControl,
 ) -> Result<(), String> {
     let v: Value = serde_json::from_str(line).map_err(|e| format!("stratum json: {e}"))?;
     if let Some(method) = v.get("method").and_then(Value::as_str) {
@@ -1498,6 +1729,7 @@ fn handle_line(
                         g.submitted.clear();
                         drop(g);
                         found.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                        control.notify_work();
                     }
                 }
             }
@@ -1512,6 +1744,8 @@ fn handle_line(
                     telemetry.log("info", "job", &format!("Pool set difficulty {d}"));
                     let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
                     g.difficulty = d;
+                    drop(g);
+                    control.notify_work();
                 }
             }
             _ => {}
@@ -1693,6 +1927,8 @@ mod tests {
             tls: false,
             tls_ca: None,
             batch: 1,
+            gpu_usage: 100,
+            cpu_usage: 100,
         }
     }
 
@@ -1999,11 +2235,13 @@ mod tests {
             },
         }]));
         // Both lines are already in the socket buffer. They must be applied before submit.
+        let control = SessionControl::new();
         handle_line(
             r#"{"id":null,"method":"mining.set_difficulty","params":[16]}"#,
             &state,
             &found,
             &tel,
+            &control,
         )
         .unwrap();
         let kept = submittable(&state, &found);
@@ -2023,7 +2261,7 @@ mod tests {
         let new_job = job("2");
         let params = serde_json::to_string(&new_job.to_params()).unwrap();
         let line = format!(r#"{{"id":null,"method":"mining.notify","params":{params}}}"#);
-        handle_line(&line, &state, &found, &tel).unwrap();
+        handle_line(&line, &state, &found, &tel, &control).unwrap();
         assert!(found.lock().unwrap().is_empty(), "stale job hit was kept");
         assert_eq!(
             state
@@ -2512,5 +2750,239 @@ mod tests {
             "job switch took {:?}",
             t1.elapsed()
         );
+    }
+
+    #[test]
+    fn miner_config_rejects_out_of_range_usage() {
+        let mut cfg = cfg_for("127.0.0.1:3333");
+        assert!(cfg.validate().is_ok());
+        cfg.gpu_usage = 9;
+        assert!(cfg.validate().is_err());
+        cfg.gpu_usage = 10;
+        cfg.cpu_usage = 101;
+        assert!(cfg.validate().is_err());
+        cfg.cpu_usage = 65;
+        assert!(cfg.validate().is_ok());
+    }
+
+    struct CountBackend {
+        counts: Arc<Mutex<Vec<u64>>>,
+        delay: Duration,
+    }
+
+    impl MineBackend for CountBackend {
+        fn search(
+            &mut self,
+            _preimage: &bbc_crypto::Hash32,
+            _height: u64,
+            _start: u64,
+            count: u64,
+            _target: bbc_types::U256,
+            stop: &AtomicBool,
+        ) -> Result<Vec<Candidate>, String> {
+            self.counts.lock().unwrap().push(count);
+            let deadline = Instant::now() + self.delay;
+            while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(Vec::new())
+        }
+
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+    }
+
+    #[test]
+    fn usage_scales_cpu_batch_and_full_speed_keeps_batch() {
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let backend = CountBackend {
+            counts: counts.clone(),
+            delay: Duration::from_millis(0),
+        };
+        let state = Arc::new(Mutex::new(JobState {
+            job: Some(job("1")),
+            ..JobState::new()
+        }));
+        let control = SessionControl::new();
+        control.set_cpu_usage(50);
+        let worker = std::thread::spawn({
+            let state = state.clone();
+            let control = control.clone();
+            move || {
+                worker_loop(
+                    Box::new(backend),
+                    0,
+                    1,
+                    32,
+                    state,
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(Mutex::new(Vec::new())),
+                    control,
+                    false,
+                    Arc::new(Mutex::new(None)),
+                    None,
+                );
+            }
+        });
+        let start = Instant::now();
+        while counts.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        control.stop();
+        worker.join().unwrap();
+        assert_eq!(counts.lock().unwrap()[0], 16);
+
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let backend = CountBackend {
+            counts: counts.clone(),
+            delay: Duration::from_millis(0),
+        };
+        let control = SessionControl::new();
+        let worker = std::thread::spawn({
+            let state = state.clone();
+            let control = control.clone();
+            move || {
+                worker_loop(
+                    Box::new(backend),
+                    0,
+                    1,
+                    32,
+                    state,
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(Mutex::new(Vec::new())),
+                    control,
+                    false,
+                    Arc::new(Mutex::new(None)),
+                    None,
+                );
+            }
+        });
+        let start = Instant::now();
+        while counts.lock().unwrap().len() < 3 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        control.stop();
+        worker.join().unwrap();
+        let seen = counts.lock().unwrap();
+        assert!(
+            seen.iter().take(3).all(|c| *c == 32),
+            "full-speed CPU batches changed: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn duty_cycle_sleep_wakes_on_job_usage_pause_and_stop() {
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let backend = CountBackend {
+            counts: counts.clone(),
+            delay: Duration::from_millis(20),
+        };
+        let state = Arc::new(Mutex::new(JobState {
+            job: Some(job("1")),
+            ..JobState::new()
+        }));
+        let control = SessionControl::new();
+        control.set_cpu_usage(10);
+        let worker = std::thread::spawn({
+            let state = state.clone();
+            let control = control.clone();
+            move || {
+                worker_loop(
+                    Box::new(backend),
+                    0,
+                    1,
+                    8,
+                    state,
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(Mutex::new(Vec::new())),
+                    control,
+                    false,
+                    Arc::new(Mutex::new(None)),
+                    None,
+                );
+            }
+        });
+        let start = Instant::now();
+        while counts.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // First search is ~20 ms; 10% usage would otherwise idle ~180 ms.
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        state.lock().unwrap().job = Some(job("2"));
+        control.notify_work();
+        while counts.lock().unwrap().len() < 2 {
+            assert!(
+                t0.elapsed() < Duration::from_millis(150),
+                "new job did not wake the duty-cycle sleep"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        std::thread::sleep(Duration::from_millis(30));
+        let t1 = Instant::now();
+        control.set_cpu_usage(100);
+        while counts.lock().unwrap().len() < 3 {
+            assert!(
+                t1.elapsed() < Duration::from_millis(150),
+                "live usage change did not wake the duty-cycle sleep"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        control.pause();
+        std::thread::sleep(Duration::from_millis(50));
+        let paused_at = counts.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            counts.lock().unwrap().len(),
+            paused_at,
+            "pause kept hashing"
+        );
+        control.resume();
+        let t2 = Instant::now();
+        while counts.lock().unwrap().len() <= paused_at {
+            assert!(
+                t2.elapsed() < Duration::from_millis(200),
+                "resume did not restart hashing"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let t3 = Instant::now();
+        control.stop();
+        worker.join().unwrap();
+        assert!(
+            t3.elapsed() < Duration::from_millis(500),
+            "stop took {:?}",
+            t3.elapsed()
+        );
+    }
+
+    #[test]
+    fn interruptible_wait_wakes_on_notify_without_stopping() {
+        let control = SessionControl::new();
+        let waiter = control.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let handle = std::thread::spawn(move || {
+            flag.store(true, Ordering::SeqCst);
+            waiter.wait_interruptible(Duration::from_secs(30))
+        });
+        wait_flag(&started);
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = Instant::now();
+        control.notify_work();
+        assert!(!handle.join().unwrap());
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "notify wait took {:?}",
+            t0.elapsed()
+        );
+        assert!(!control.stopped());
     }
 }

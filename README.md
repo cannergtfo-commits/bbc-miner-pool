@@ -27,6 +27,21 @@ bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1q... --backend ope
 
 Use `--backend cpu` when the machine has no OpenCL GPU.
 
+### GPU usage, presets, and pause
+
+The desktop UI has a **GPU usage** slider from 10% to 100% (default 100%) with **Light · 30%**, **Balanced · 65%**, and **Full · 100%** presets. CPU mining has the same usage slider plus the existing thread-count control. Move the slider while mining: the miner keeps the Stratum connection and applies the new load on the next dispatch. **Pause** stops hashing without dropping the pool connection; **Resume** continues.
+
+At 100% the miner keeps the full GPU batch and inserts no sleep. Below 100% it shortens each dispatch and sleeps between kernel launches so average GPU load and temperatures drop and the desktop stays responsive. A new job, a live slider change, Pause, or Stop wakes that sleep immediately so stale work is not mined. The UI and logs show the active usage percent.
+
+The CLI uses the same range:
+
+```sh
+bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1q... --backend opencl --device 0 --gpu-usage 65
+bbc-pool-miner --pool pool.blazarforce.net:3334 --address bbc1q... --backend cpu --threads 2 --cpu-usage 30
+```
+
+`--gpu-usage` and `--cpu-usage` accept `10`–`100`. The last value is saved in the miner data folder (`miner-prefs.json` next to the UI `settings.json`) and reused when the flag is omitted.
+
 ## CPU / AI Agent quickstart
 
 Low-hashrate CPU miners and AI agents should **not** use port 3333. That GPU port starts at difficulty 65,536, so a ~100 H/s worker can sit idle past the 300 s timeout before the first share.
@@ -175,8 +190,8 @@ Payouts default to dry-run (`dry_run_payouts = true`). Dry-run does not incremen
 ## Miner
 
 ```sh
-cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3334 --address bbc1… --backend cpu
-cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend opencl --device 0
+cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3334 --address bbc1… --backend cpu --cpu-usage 65
+cargo run -p bbc-pool-miner -- --pool 127.0.0.1:3333 --address bbc1… --backend opencl --device 0 --gpu-usage 65
 ```
 
 The miner authorizes with the payout address, mines only its assigned nonce partition, and submits shares. `--backend opencl` (the default of `bbc-pool-miner-ui`) runs the same ProgPoW 0.9.4 OpenCL kernel as `bbc-miner`: the device scans `[nonce_start, nonce_start + nonce_count)` against the share target, and every hit is re-verified with `bbc-pow` before `mining.submit`. OpenCL is loaded at runtime (`opencl3` with the `dynamic` feature), so the build does not need NVIDIA or AMD SDK headers. If no driver is installed the miner says so and CPU mining still works. `--backend cuda` is optional (`--features cuda`) and off by default. TLS is enabled with `--tls` (optional `--tls-ca pool.crt` to pin a certificate).
@@ -188,7 +203,7 @@ cargo build --release -p bbc-pool-miner-ui
 cargo run -p bbc-pool-miner-ui -- --no-browser
 ```
 
-On Windows the same command is `cargo build --release -p bbc-pool-miner-ui`. Settings live in `%APPDATA%\bbc-pool-miner` (or `%USERPROFILE%\AppData\Roaming\bbc-pool-miner`). The UI lists detected OpenCL GPUs by device index and starts the miner with `--backend opencl --device <idx>`. It defaults to `pool.blazarforce.net:3333` for GPU mining and `pool.blazarforce.net:3334` for CPU / agent mining, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, and a log console. On a first launch with no `settings.json`, an OpenCL GPU selects the `opencl` backend on device 0 and port 3333; otherwise the backend is CPU on port 3334. The worker name defaults to the machine hostname, or `rig1`. The first GPU job builds the epoch DAG (about 3 GB of GPU memory).
+On Windows the same command is `cargo build --release -p bbc-pool-miner-ui`. Settings live in `%APPDATA%\bbc-pool-miner` (or `%USERPROFILE%\AppData\Roaming\bbc-pool-miner`). The UI lists detected OpenCL GPUs by device index and starts the miner with `--backend opencl --device <idx>`. It defaults to `pool.blazarforce.net:3333` for GPU mining and `pool.blazarforce.net:3334` for CPU / agent mining, validates `bbc1…` payout addresses, and shows live hashrate, share counts, vardiff, job height, GPU/CPU usage, and a log console. GPU usage, CPU usage, and the last CLI `--gpu-usage` / `--cpu-usage` values persist in that folder. On a first launch with no `settings.json`, an OpenCL GPU selects the `opencl` backend on device 0 and port 3333; otherwise the backend is CPU on port 3334. The worker name defaults to the machine hostname, or `rig1`. The first GPU job builds the epoch DAG (about 3 GB of GPU memory).
 
 ## Dashboard
 

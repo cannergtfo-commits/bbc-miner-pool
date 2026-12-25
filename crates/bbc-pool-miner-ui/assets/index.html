@@ -32,6 +32,7 @@
     </div>
     <div class="hero-right">
       <button id="startbtn" class="btn primary xl" disabled>Start mining</button>
+      <button id="pausebtn" class="btn xl hidden">Pause</button>
       <button id="stopbtn" class="btn xl stop hidden">Stop mining</button>
       <div id="starthint" class="hint"></div>
     </div>
@@ -44,6 +45,7 @@
     <div class="card stat"><div class="label">Vardiff</div><div class="val" id="s-diff">–</div><div class="sub">current share difficulty</div></div>
     <div class="card stat"><div class="label">Block / job</div><div class="val" id="s-height">–</div><div class="sub" id="s-job">no job yet</div></div>
     <div class="card stat"><div class="label">Uptime</div><div class="val" id="s-uptime">–</div></div>
+    <div class="card stat"><div class="label">Usage</div><div class="val" id="s-usage">100%</div><div class="sub" id="s-usage-sub">GPU / CPU load target</div></div>
   </section>
 
   <section class="grid two">
@@ -71,10 +73,26 @@
       <div id="cpuopts">
         <div class="row"><input type="range" id="threads" min="1" max="8" value="1"><span id="threadsval" class="mono"></span></div>
         <div class="hint">CPU threads share the assigned nonce partition. Fewer threads keep your PC responsive.</div>
+        <div class="label sp">CPU usage</div>
+        <div class="row"><input type="range" id="cpuusage" min="10" max="100" value="100"><span id="cpuusageval" class="mono">100%</span></div>
+        <div class="seg presets" id="cpupresets">
+          <button type="button" data-usage="30">Light</button>
+          <button type="button" data-usage="65">Balanced</button>
+          <button type="button" data-usage="100">Full</button>
+        </div>
+        <div class="hint">Lower CPU usage shortens each work slice and sleeps between slices. You can change this while mining.</div>
       </div>
       <div id="gpuopts" class="hidden">
         <select id="devsel"></select>
         <div class="hint" id="gpuhint">OpenCL ProgPoW 0.9.4. Pick a graphics card. The first job builds the epoch DAG (about 3 GB of GPU memory).</div>
+        <div class="label sp">GPU usage</div>
+        <div class="row"><input type="range" id="gpuusage" min="10" max="100" value="100"><span id="gpuusageval" class="mono">100%</span></div>
+        <div class="seg presets" id="gpupresets">
+          <button type="button" data-usage="30">Light · 30%</button>
+          <button type="button" data-usage="65">Balanced · 65%</button>
+          <button type="button" data-usage="100">Full · 100%</button>
+        </div>
+        <div class="hint">100% is full speed. Lower values scale the GPU batch and pace between kernel launches so the desktop stays responsive. The slider works while mining and does not drop the pool connection.</div>
       </div>
       <div class="label sp">Connection</div>
       <div class="hint" id="connhint">Idle</div>

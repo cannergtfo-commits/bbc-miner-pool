@@ -74,27 +74,32 @@
   function render(st) {
     S = st;
     const s = st.settings, m = st.miner;
-    const active = m.state === 'mining' || m.state === 'connecting';
+    const paused = m.state === 'paused' || !!m.paused;
+    const active = m.state === 'mining' || m.state === 'connecting' || paused;
     const stopping = m.state === 'stopping';
     const running = active || stopping;
     $('ver').textContent = 'v' + st.version;
     $('netpill').textContent = 'beta mainnet';
 
     const np = $('poolpill').querySelector('.dot');
-    np.className = 'dot ' + (m.state === 'mining' ? 'run' : (m.state === 'error' ? 'off' : ''));
-    $('poolpilltext').textContent = m.state === 'mining' ? 'pool · mining' : (m.status || 'pool');
+    np.className = 'dot ' + ((m.state === 'mining' || paused) ? 'run' : (m.state === 'error' ? 'off' : ''));
+    $('poolpilltext').textContent = paused ? 'pool · paused' : (m.state === 'mining' ? 'pool · mining' : (m.status || 'pool'));
 
     if (m.state === 'error' && m.last_error) setBanner(m.last_error, true);
     else setBanner('');
 
-    $('hashrate').textContent = active ? (m.hashrate > 0 ? fmtRate(m.hashrate) : 'Measuring…') : '0 H/s';
+    $('hashrate').textContent = paused ? 'Paused' : (active ? (m.hashrate > 0 ? fmtRate(m.hashrate) : 'Measuring…') : '0 H/s');
     const sd = $('statusdot');
-    sd.className = 'dot ' + (m.state === 'mining' ? 'run' : (m.state === 'error' ? 'off' : ''));
-    $('statustext').textContent = stopping ? 'Stopping…' : (m.status || (active ? 'Mining' : 'Idle'));
-    if (active) { hist.push(m.hashrate || 0); if (hist.length > 90) hist.shift(); } else if (hist.length) { hist = []; }
+    sd.className = 'dot ' + ((m.state === 'mining' || paused) ? 'run' : (m.state === 'error' ? 'off' : ''));
+    $('statustext').textContent = stopping ? 'Stopping…' : (m.status || (paused ? 'Paused' : (active ? 'Mining' : 'Idle')));
+    if (active && !paused) { hist.push(m.hashrate || 0); if (hist.length > 90) hist.shift(); } else if (!active && hist.length) { hist = []; }
     drawSpark();
 
     $('startbtn').classList.toggle('hidden', running);
+    $('pausebtn').classList.toggle('hidden', !running || stopping);
+    $('pausebtn').disabled = busy || stopping;
+    $('pausebtn').textContent = paused ? 'Resume' : 'Pause';
+    $('pausebtn').classList.toggle('pause', !paused);
     $('stopbtn').classList.toggle('hidden', !running);
     $('stopbtn').disabled = busy || stopping;
     $('stopbtn').textContent = stopping ? 'Stopping…' : 'Stop mining';
@@ -110,6 +115,10 @@
     $('s-height').textContent = m.height != null ? String(m.height) : '–';
     $('s-job').textContent = m.job_id ? ('job ' + m.job_id) : 'no job yet';
     $('s-uptime').textContent = active ? fmtTime(m.uptime_secs || 0) : '–';
+    const gpuBackend = (s.backend || hwTab) !== 'cpu';
+    const usageNow = gpuBackend ? (m.gpu_usage || s.gpu_usage || 100) : (m.cpu_usage || s.cpu_usage || 100);
+    $('s-usage').textContent = usageNow + '%';
+    $('s-usage-sub').textContent = paused ? 'paused · pool still connected' : ((gpuBackend ? 'GPU' : 'CPU') + ' load target');
     $('connhint').textContent = m.status || 'Idle';
 
     if (document.activeElement !== $('pool')) $('pool').value = s.pool || DEFAULT_POOL;
@@ -186,6 +195,11 @@
     if (document.activeElement !== th) th.value = cur_t;
     $('threadsval').textContent = th.value + ' of ' + st.cpu_cores + ' threads';
     th.disabled = running;
+    const cpuUsage = $('cpuusage');
+    const cpuCur = s.cpu_usage || 100;
+    if (document.activeElement !== cpuUsage) cpuUsage.value = cpuCur;
+    $('cpuusageval').textContent = cpuUsage.value + '%';
+    markPresets($('cpupresets'), Number(cpuUsage.value));
     if (hwTab !== 'cpu') {
       const sel = $('devsel');
       const list = g[hwTab] || [];
@@ -216,7 +230,18 @@
       $('gpuhint').textContent = list.length
         ? 'OpenCL ProgPoW 0.9.4. The first job builds the epoch DAG (about 3 GB of GPU memory). One card at a time.'
         : (err || 'Looking for graphics cards…');
+      const gpuUsage = $('gpuusage');
+      const gpuCur = s.gpu_usage || 100;
+      if (document.activeElement !== gpuUsage) gpuUsage.value = gpuCur;
+      $('gpuusageval').textContent = gpuUsage.value + '%';
+      markPresets($('gpupresets'), Number(gpuUsage.value));
     }
+  }
+
+  function markPresets(box, usage) {
+    [...box.children].forEach((b) => {
+      b.classList.toggle('sel', Number(b.getAttribute('data-usage')) === usage);
+    });
   }
 
   function renderLog(lines) {
@@ -254,7 +279,9 @@
       address: $('address').value,
       worker: $('worker').value,
       threads: parseInt($('threads').value, 10) || 1,
-      backend: hwTab
+      backend: hwTab,
+      gpu_usage: parseInt($('gpuusage').value, 10) || 100,
+      cpu_usage: parseInt($('cpuusage').value, 10) || 100
     };
     if (hwTab !== 'cpu') {
       const v = parseInt($('devsel').value, 10);
@@ -265,6 +292,10 @@
 
   $('startbtn').addEventListener('click', () => {
     act(() => api('/api/settings', collectSettings()).then(() => api('/api/mine/start', {})).then(() => api('/api/state')), 'starthint');
+  });
+  $('pausebtn').addEventListener('click', () => {
+    const paused = S && S.miner && (S.miner.state === 'paused' || S.miner.paused);
+    act(() => api(paused ? '/api/mine/resume' : '/api/mine/pause', {}), 'starthint');
   });
   $('stopbtn').addEventListener('click', () => {
     if (busy) return;
@@ -287,6 +318,34 @@
     if (!Number.isFinite(v)) return;
     act(() => api('/api/settings', { device: v }), 'seterr');
   });
+  function bindUsage(sliderId, labelId, field) {
+    const slider = $(sliderId);
+    slider.addEventListener('input', () => {
+      $(labelId).textContent = slider.value + '%';
+    });
+    slider.addEventListener('change', () => {
+      const body = {};
+      body[field] = parseInt(slider.value, 10) || 100;
+      act(() => api('/api/settings', body), 'seterr');
+    });
+  }
+  bindUsage('gpuusage', 'gpuusageval', 'gpu_usage');
+  bindUsage('cpuusage', 'cpuusageval', 'cpu_usage');
+  function bindPresets(boxId, sliderId, labelId, field) {
+    $(boxId).addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button');
+      if (!btn) return;
+      const usage = parseInt(btn.getAttribute('data-usage'), 10);
+      if (!Number.isFinite(usage)) return;
+      $(sliderId).value = usage;
+      $(labelId).textContent = usage + '%';
+      const body = {};
+      body[field] = usage;
+      act(() => api('/api/settings', body), 'seterr');
+    });
+  }
+  bindPresets('gpupresets', 'gpuusage', 'gpuusageval', 'gpu_usage');
+  bindPresets('cpupresets', 'cpuusage', 'cpuusageval', 'cpu_usage');
   $('address').addEventListener('input', () => {
     clearTimeout(addrTimer);
     addrTimer = setTimeout(() => {

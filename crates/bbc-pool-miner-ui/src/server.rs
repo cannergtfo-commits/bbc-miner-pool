@@ -260,6 +260,8 @@ impl App {
                         backend: settings.backend.clone(),
                         threads: settings.threads,
                         device: settings.device,
+                        gpu_usage: settings.gpu_usage,
+                        cpu_usage: settings.cpu_usage,
                         ..MinerSnapshot::default()
                     },
                     Vec::new(),
@@ -297,6 +299,8 @@ impl App {
                 "backend": settings.backend,
                 "threads": settings.threads,
                 "device": settings.device,
+                "gpu_usage": settings.gpu_usage,
+                "cpu_usage": settings.cpu_usage,
             },
             "miner": miner,
             "gpus": serde_json::to_value(self.gpus()).unwrap_or_else(|_| json!({})),
@@ -320,7 +324,10 @@ impl App {
         if run.join.is_none() {
             if let Some(t) = &run.telemetry {
                 let state = t.snapshot().state;
-                if matches!(state.as_str(), "connecting" | "mining" | "stopping") {
+                if matches!(
+                    state.as_str(),
+                    "connecting" | "mining" | "paused" | "stopping"
+                ) {
                     t.mark_idle();
                 }
             }
@@ -343,6 +350,7 @@ impl App {
             let _ = j.join();
         }
         let control = SessionControl::new();
+        control.apply_config(&cfg);
         let telemetry = Telemetry::new(&cfg);
         let c = control.clone();
         let t = telemetry.clone();
@@ -475,6 +483,14 @@ impl App {
                 self.stop_mining();
                 json_ok(self.snapshot_json())
             }
+            "/api/mine/pause" => match self.set_paused(true) {
+                Ok(()) => json_ok(self.snapshot_json()),
+                Err(e) => json_status(StatusCode::BAD_REQUEST, json!({"error": e})),
+            },
+            "/api/mine/resume" => match self.set_paused(false) {
+                Ok(()) => json_ok(self.snapshot_json()),
+                Err(e) => json_status(StatusCode::BAD_REQUEST, json!({"error": e})),
+            },
             _ => (StatusCode::NOT_FOUND, "not found").into_response(),
         }
     }
@@ -505,22 +521,58 @@ impl App {
             return json_status(StatusCode::BAD_REQUEST, json!({"error": "bad json"}));
         };
         self.reap_finished();
-        {
+        let live = {
             let run = lk(&self.inner.run);
-            if run.control.as_ref().is_some_and(|c| !c.stopped()) {
-                return json_status(
-                    StatusCode::CONFLICT,
-                    json!({"error": "stop mining before changing settings"}),
-                );
-            }
+            run.control.as_ref().is_some_and(|c| !c.stopped())
+        };
+        if live && !settings::patch_is_live_usage(&patch) {
+            return json_status(
+                StatusCode::CONFLICT,
+                json!({"error": "stop mining before changing settings"}),
+            );
         }
         let mut settings = lk(&self.inner.settings);
         if let Err(e) = settings::apply_patch(&mut settings, &patch) {
             return json_status(StatusCode::BAD_REQUEST, json!({"error": e}));
         }
+        let gpu_usage = settings.gpu_usage;
+        let cpu_usage = settings.cpu_usage;
         let _ = settings::save(&self.inner.data.join("settings.json"), &settings);
         drop(settings);
+        if live {
+            let run = lk(&self.inner.run);
+            if let Some(control) = &run.control {
+                control.set_gpu_usage(gpu_usage);
+                control.set_cpu_usage(cpu_usage);
+            }
+            if let Some(tel) = &run.telemetry {
+                tel.note_usage(gpu_usage, cpu_usage);
+            }
+        }
         json_ok(self.snapshot_json())
+    }
+
+    fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.reap_finished();
+        let (control, telemetry) = {
+            let run = lk(&self.inner.run);
+            (run.control.clone(), run.telemetry.clone())
+        };
+        let Some(control) = control else {
+            return Err("the miner is not running".into());
+        };
+        if control.stopped() {
+            return Err("the miner is not running".into());
+        }
+        if paused {
+            control.pause();
+        } else {
+            control.resume();
+        }
+        if let Some(tel) = telemetry {
+            tel.note_pause(paused);
+        }
+        Ok(())
     }
 
     fn validate_address(&self, body: &[u8]) -> Response {
@@ -677,6 +729,10 @@ mod tests {
             assert!(!s.contains("https://"), "{name}: remote url");
         }
         assert!(APP_JS.contains("/api/mine/stop"));
+        assert!(APP_JS.contains("/api/mine/pause"));
+        assert!(APP_JS.contains("gpu_usage"));
+        assert!(INDEX_HTML.contains("id=\"gpuusage\""));
+        assert!(INDEX_HTML.contains("Balanced"));
         assert!(APP_JS.contains("Stopping…"));
         assert!(!INDEX_HTML.contains("<script>") && !INDEX_HTML.contains(" style="));
         assert!(!INDEX_HTML.contains(" onclick="));
@@ -799,6 +855,8 @@ mod tests {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["settings"]["device"], 0);
+        assert_eq!(v["settings"]["gpu_usage"], 100);
+        assert_eq!(v["settings"]["cpu_usage"], 100);
         assert_eq!(v["gpus"]["opencl_linked"], true);
         assert_eq!(v["gpus"]["cuda_linked"], false);
         let opencl = v["gpus"]["opencl"].as_array().unwrap();

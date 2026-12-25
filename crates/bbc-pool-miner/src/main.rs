@@ -1,7 +1,10 @@
 //! Thin Stratum pool miner. Connects to the pool, mines the assigned nonce partition,
 //! and submits shares. The payout address is a `bbc1…` account; the miner holds no key.
 
-use bbc_pool_miner::{MinerConfig, SessionControl, Telemetry, run_session};
+use bbc_pool_miner::{
+    MinerConfig, MinerPrefs, SessionControl, Telemetry, default_data_dir, load_prefs, parse_usage,
+    prefs_path, run_session, save_prefs,
+};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -35,6 +38,15 @@ struct Cli {
     /// Nonces hashed per inner loop.
     #[arg(long, default_value_t = 32)]
     batch: u64,
+    /// GPU usage percent (10-100). Default: saved setting, or 100.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(10..=100))]
+    gpu_usage: Option<u8>,
+    /// CPU usage percent (10-100). Default: saved setting, or 100.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(10..=100))]
+    cpu_usage: Option<u8>,
+    /// Directory for saved usage prefs. Default: the desktop miner data folder.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 }
 
 fn main() {
@@ -49,6 +61,28 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    let data = cli.data_dir.clone().or_else(default_data_dir);
+    let saved = data
+        .as_ref()
+        .map(|dir| load_prefs(&prefs_path(dir)))
+        .unwrap_or_default();
+    let gpu_usage = match cli.gpu_usage {
+        Some(v) => parse_usage(u32::from(v))?,
+        None => saved.gpu_usage,
+    };
+    let cpu_usage = match cli.cpu_usage {
+        Some(v) => parse_usage(u32::from(v))?,
+        None => saved.cpu_usage,
+    };
+    if let Some(dir) = &data {
+        let _ = save_prefs(
+            &prefs_path(dir),
+            &MinerPrefs {
+                gpu_usage,
+                cpu_usage,
+            },
+        );
+    }
     let cfg = MinerConfig {
         pool: cli.pool,
         address: cli.address,
@@ -59,8 +93,14 @@ fn run() -> Result<(), String> {
         tls: cli.tls,
         tls_ca: cli.tls_ca,
         batch: cli.batch,
+        gpu_usage,
+        cpu_usage,
     };
     cfg.validate()?;
+    eprintln!(
+        "GPU usage {}% · CPU usage {}%",
+        cfg.gpu_usage, cfg.cpu_usage
+    );
     let control = SessionControl::new();
     let telemetry = Telemetry::new(&cfg);
     let tel = telemetry.clone();
@@ -80,4 +120,76 @@ fn run() -> Result<(), String> {
         }
     });
     run_session(cfg, control, telemetry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).expect("cli")
+    }
+
+    #[test]
+    fn cli_parses_gpu_and_cpu_usage_flags() {
+        let cli = parse(&[
+            "bbc-pool-miner",
+            "--address",
+            "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+            "--gpu-usage",
+            "65",
+            "--cpu-usage",
+            "30",
+        ]);
+        assert_eq!(cli.gpu_usage, Some(65));
+        assert_eq!(cli.cpu_usage, Some(30));
+        let omitted = parse(&[
+            "bbc-pool-miner",
+            "--address",
+            "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+        ]);
+        assert_eq!(omitted.gpu_usage, None);
+        assert_eq!(omitted.cpu_usage, None);
+    }
+
+    #[test]
+    fn cli_rejects_usage_outside_10_to_100() {
+        let low = Cli::try_parse_from([
+            "bbc-pool-miner",
+            "--address",
+            "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+            "--gpu-usage",
+            "9",
+        ]);
+        assert!(low.is_err());
+        let high = Cli::try_parse_from([
+            "bbc-pool-miner",
+            "--address",
+            "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+            "--gpu-usage",
+            "101",
+        ]);
+        assert!(high.is_err());
+    }
+
+    #[test]
+    fn omitted_cli_usage_loads_saved_prefs() {
+        let dir =
+            std::env::temp_dir().join(format!("bbc-pool-miner-cli-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        save_prefs(
+            &prefs_path(&dir),
+            &MinerPrefs {
+                gpu_usage: 65,
+                cpu_usage: 30,
+            },
+        )
+        .unwrap();
+        let loaded = load_prefs(&prefs_path(&dir));
+        assert_eq!(loaded.gpu_usage, 65);
+        assert_eq!(loaded.cpu_usage, 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
