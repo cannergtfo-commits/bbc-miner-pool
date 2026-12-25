@@ -1,5 +1,14 @@
 # BBC mining pool (beta mainnet)
 
+**Official links**
+
+- Blazar Bot Chain (BBC) site: [https://bbc.blazarforce.net](https://bbc.blazarforce.net)
+- Whitepaper v0.2: [https://bbc.blazarforce.net/whitepaper/BBC-Whitepaper-v0.2.pdf](https://bbc.blazarforce.net/whitepaper/BBC-Whitepaper-v0.2.pdf)
+- 0% fee PPLNS mining pool: [https://pool.blazarforce.net/](https://pool.blazarforce.net/)
+- Block explorer: [https://explorer.blazarforce.net/](https://explorer.blazarforce.net/)
+
+Beta · AI security-reviewed, not independently audited.
+
 ## Quickstart (Mine on BBC Mainnet — 0% Fee)
 
 No toolchain and no config file. A fresh install is already pointed at `pool.blazarforce.net:3333`.
