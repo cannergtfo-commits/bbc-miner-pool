@@ -13,10 +13,12 @@
     )
 )]
 
+pub mod amount;
 pub mod backend;
 pub mod engine;
 pub mod tls;
 pub mod usage;
+pub mod wallet;
 
 pub use backend::{
     CpuBackend, GpuInventory, MineBackend, backend_from_name, gpu_inventory, nonce_in_range,
@@ -29,7 +31,7 @@ pub use engine::{
     validate_payout_address, validate_pool_addr,
 };
 pub use usage::{
-    DEFAULT_USAGE, MAX_USAGE, MIN_USAGE, MinerPrefs, PRESET_BALANCED, PRESET_FULL, PRESET_LIGHT,
-    clamp_usage, default_data_dir, idle_after_work, load_prefs, parse_usage, prefs_path,
-    save_prefs, scaled_cpu_batch, scaled_gpu_batch,
+    DEFAULT_USAGE, MAX_USAGE, MIN_USAGE, MinerPrefs, PRESET_10, PRESET_25, PRESET_50, PRESET_80,
+    PRESET_BALANCED, PRESET_FULL, PRESET_LIGHT, clamp_usage, default_data_dir, idle_after_work,
+    load_prefs, parse_usage, prefs_path, save_prefs, scaled_cpu_batch, scaled_gpu_batch,
 };

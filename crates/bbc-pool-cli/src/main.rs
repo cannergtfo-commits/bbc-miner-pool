@@ -31,6 +31,12 @@ struct Cli {
     /// Path to a 32-byte seed file (raw or 64 hex digits). Never pass a key on argv.
     #[arg(long, global = true)]
     key_file: Option<PathBuf>,
+    /// Encrypted BBCKEYS1 keystore. Alternative to `--key-file`.
+    #[arg(long, global = true)]
+    keystore: Option<PathBuf>,
+    /// Password file for `--keystore` (mode 0600). Never pass a password on argv.
+    #[arg(long, global = true)]
+    password_file: Option<PathBuf>,
     /// Simulate only. Conflicts with `--broadcast`. Default when neither flag is set.
     #[arg(long, global = true, conflicts_with = "broadcast")]
     dry_run: bool,
@@ -43,8 +49,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Print the bbc1 address for --key-file.
+    /// Print the bbc1 address for --key-file or --keystore.
     Address,
+    /// Create a new encrypted BBCKEYS1 payout keystore.
+    KeystoreCreate {
+        /// Output keystore path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Password file (mode 0600). Never pass a password on argv.
+        #[arg(long)]
+        password_file: PathBuf,
+    },
     /// Deploy the payout contract.
     Deploy {
         /// Wasm file.
@@ -92,21 +107,25 @@ fn run() -> Result<(), String> {
             "broadcast enabled: bbc_sendRawTransaction will be called after a successful simulate"
         );
     }
+    if let Command::KeystoreCreate { out, password_file } = &cli.cmd {
+        keys::create_keystore(out, password_file)?;
+        let kp = keys::load_keystore(out, password_file)?;
+        println!("{}", encode_mainnet(&bbc_sdk::sign::address(&kp)));
+        return Ok(());
+    }
+    let kp = load_cli_key(&cli)?;
     match cli.cmd {
         Command::Address => {
-            let path = cli.key_file.ok_or("--key-file is required")?;
-            let kp = keys::load_keypair(&path)?;
             let addr = bbc_sdk::sign::address(&kp);
             println!("{}", encode_mainnet(&addr));
             Ok(())
         }
+        Command::KeystoreCreate { .. } => Ok(()),
         Command::Deploy {
             wasm,
             salt,
             gas_limit,
         } => {
-            let path = cli.key_file.ok_or("--key-file is required")?;
-            let kp = keys::load_keypair(&path)?;
             let code = std::fs::read(&wasm).map_err(|e| format!("read wasm: {e}"))?;
             if code.len() > 192 * 1024 {
                 return Err("wasm exceeds 192 KiB".into());
@@ -120,8 +139,6 @@ fn run() -> Result<(), String> {
             payouts,
             gas_limit,
         } => {
-            let path = cli.key_file.ok_or("--key-file is required")?;
-            let kp = keys::load_keypair(&path)?;
             let contract = decode_mainnet(&contract).map_err(|e| e.to_string())?;
             if is_zero_address(&contract) {
                 return Err("contract must not be the zero address".into());
@@ -129,6 +146,21 @@ fn run() -> Result<(), String> {
             let list = load_payouts(&payouts, &contract)?;
             payout(&cli.rpc, &kp, contract, batch_id, &list, gas_limit, live)
         }
+    }
+}
+
+fn load_cli_key(cli: &Cli) -> Result<bbc_crypto::sig::signing::MlDsa65Keypair, String> {
+    match (&cli.key_file, &cli.keystore) {
+        (Some(_), Some(_)) => Err("set --key-file or --keystore, not both".into()),
+        (Some(path), None) => keys::load_keypair(path),
+        (None, Some(path)) => {
+            let pw = cli
+                .password_file
+                .as_deref()
+                .ok_or("--keystore needs --password-file")?;
+            keys::load_keystore(path, pw)
+        }
+        (None, None) => Err("--key-file or --keystore is required".into()),
     }
 }
 

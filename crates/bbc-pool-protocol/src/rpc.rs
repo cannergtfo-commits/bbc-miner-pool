@@ -198,6 +198,11 @@ impl RpcClient {
         self.call("bbc_getAccount", json!({ "address": address }))
     }
 
+    /// `bbc_getBalance`.
+    pub fn get_balance(&self, address: &str) -> Result<Value, RpcError> {
+        self.call("bbc_getBalance", json!({ "address": address }))
+    }
+
     /// `bbc_estimateFee`.
     pub fn estimate_fee(
         &self,

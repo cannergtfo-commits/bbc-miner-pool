@@ -74,11 +74,13 @@
         <div class="row"><input type="range" id="threads" min="1" max="8" value="1"><span id="threadsval" class="mono"></span></div>
         <div class="hint">CPU threads share the assigned nonce partition. Fewer threads keep your PC responsive.</div>
         <div class="label sp">CPU usage</div>
-        <div class="row"><input type="range" id="cpuusage" min="10" max="100" value="100"><span id="cpuusageval" class="mono">100%</span></div>
+        <div class="row"><input type="range" id="cpuusage" min="1" max="100" value="100"><span id="cpuusageval" class="mono">100%</span></div>
         <div class="seg presets" id="cpupresets">
-          <button type="button" data-usage="30">Light</button>
-          <button type="button" data-usage="65">Balanced</button>
-          <button type="button" data-usage="100">Full</button>
+          <button type="button" data-usage="10">10%</button>
+          <button type="button" data-usage="25">25%</button>
+          <button type="button" data-usage="50">50%</button>
+          <button type="button" data-usage="80">80%</button>
+          <button type="button" data-usage="100">100%</button>
         </div>
         <div class="hint">Lower CPU usage shortens each work slice and sleeps between slices. You can change this while mining.</div>
       </div>
@@ -86,11 +88,13 @@
         <select id="devsel"></select>
         <div class="hint" id="gpuhint">OpenCL ProgPoW 0.9.4. Pick a graphics card. The first job builds the epoch DAG (about 3 GB of GPU memory).</div>
         <div class="label sp">GPU usage</div>
-        <div class="row"><input type="range" id="gpuusage" min="10" max="100" value="100"><span id="gpuusageval" class="mono">100%</span></div>
+        <div class="row"><input type="range" id="gpuusage" min="1" max="100" value="100"><span id="gpuusageval" class="mono">100%</span></div>
         <div class="seg presets" id="gpupresets">
-          <button type="button" data-usage="30">Light · 30%</button>
-          <button type="button" data-usage="65">Balanced · 65%</button>
-          <button type="button" data-usage="100">Full · 100%</button>
+          <button type="button" data-usage="10">10%</button>
+          <button type="button" data-usage="25">25%</button>
+          <button type="button" data-usage="50">50%</button>
+          <button type="button" data-usage="80">80%</button>
+          <button type="button" data-usage="100">100%</button>
         </div>
         <div class="hint">100% is full speed. Lower values scale the GPU batch and pace between kernel launches so the desktop stays responsive. The slider works while mining and does not drop the pool connection.</div>
       </div>

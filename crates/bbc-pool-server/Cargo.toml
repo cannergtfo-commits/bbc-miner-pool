@@ -16,7 +16,7 @@ name = "bbc_pool_server"
 path = "src/lib.rs"
 
 [dependencies]
-bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-crypto = { workspace = true, features = ["signing", "keystore"] }
 bbc-pool-protocol = { workspace = true }
 bbc-pow = { workspace = true }
 bbc-sdk = { workspace = true }
@@ -34,7 +34,7 @@ axum = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-crypto = { workspace = true, features = ["signing", "keystore"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 http-body-util = "0.1"
 tokio = { workspace = true }

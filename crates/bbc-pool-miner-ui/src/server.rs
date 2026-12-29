@@ -732,7 +732,8 @@ mod tests {
         assert!(APP_JS.contains("/api/mine/pause"));
         assert!(APP_JS.contains("gpu_usage"));
         assert!(INDEX_HTML.contains("id=\"gpuusage\""));
-        assert!(INDEX_HTML.contains("Balanced"));
+        assert!(INDEX_HTML.contains("data-usage=\"25\""));
+        assert!(INDEX_HTML.contains("data-usage=\"80\""));
         assert!(APP_JS.contains("Stopping…"));
         assert!(!INDEX_HTML.contains("<script>") && !INDEX_HTML.contains(" style="));
         assert!(!INDEX_HTML.contains(" onclick="));

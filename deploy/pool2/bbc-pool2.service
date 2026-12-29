@@ -1,0 +1,22 @@
+[Unit]
+Description=BBC mining pool instance 2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bbc-pool2
+Group=bbc-pool2
+WorkingDirectory=/var/lib/bbc-pool2
+ExecStart=/usr/local/bin/bbc-pool-server --config /etc/bbc-pool2/pool2.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bbc-pool2
+ReadOnlyPaths=/etc/bbc-pool2
+
+[Install]
+WantedBy=multi-user.target

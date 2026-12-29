@@ -33,9 +33,9 @@ pub struct Settings {
     pub threads: usize,
     /// GPU device index.
     pub device: usize,
-    /// GPU usage percent (10-100).
+    /// GPU usage percent (1-100).
     pub gpu_usage: u8,
-    /// CPU usage percent (10-100).
+    /// CPU usage percent (1-100).
     pub cpu_usage: u8,
 }
 
@@ -413,13 +413,13 @@ mod tests {
         assert_eq!(prefs.cpu_usage, 30);
 
         let mut patch = SettingsPatch {
-            gpu_usage: Some(9),
+            gpu_usage: Some(0),
             ..SettingsPatch::default()
         };
         assert!(apply_patch(&mut saved, &patch).is_err());
-        patch.gpu_usage = Some(30);
+        patch.gpu_usage = Some(25);
         apply_patch(&mut saved, &patch).unwrap();
-        assert_eq!(saved.gpu_usage, 30);
+        assert_eq!(saved.gpu_usage, 25);
         assert!(patch_is_live_usage(&patch));
         patch.threads = Some(2);
         assert!(!patch_is_live_usage(&patch));

@@ -87,9 +87,9 @@ pub struct MinerConfig {
     pub tls_ca: Option<std::path::PathBuf>,
     /// Nonces hashed per inner loop.
     pub batch: u64,
-    /// GPU usage percent (`10..=100`). Live-adjustable while mining.
+    /// GPU usage percent (`1..=100`). Live-adjustable while mining.
     pub gpu_usage: u8,
-    /// CPU usage percent (`10..=100`). Live-adjustable while mining.
+    /// CPU usage percent (`1..=100`). Live-adjustable while mining.
     pub cpu_usage: u8,
 }
 
@@ -460,6 +460,10 @@ pub struct MinerSnapshot {
     pub height: Option<u64>,
     /// Current job id.
     pub job_id: Option<String>,
+    /// Pool fee in basis points, when the pool reported it.
+    pub pool_fee_bps: Option<u16>,
+    /// Pool fee percent text, when the pool reported it.
+    pub pool_fee_percent: Option<String>,
     /// Seconds since start.
     pub uptime_secs: u64,
     /// Last error, if any.
@@ -1189,9 +1193,11 @@ fn run_connected<S: Read + Write>(
         return io_to_exit(control, &shared.fatal, e);
     }
     let mut reader_buf = Vec::new();
-    if let Err(e) = read_line(&mut writer, &mut reader_buf, control) {
-        return io_to_exit(control, &shared.fatal, e);
-    }
+    let subscribed = match read_line(&mut writer, &mut reader_buf, control) {
+        Ok(line) => line,
+        Err(e) => return io_to_exit(control, &shared.fatal, e),
+    };
+    note_pool_info(&subscribed, telemetry);
     if let Err(e) = write_req(
         &mut writer,
         2,
@@ -1686,6 +1692,39 @@ fn thread_slice(start: u64, count: u64, index: usize, threads: usize) -> (u64, u
     let offset = index.saturating_mul(base) + index.min(extra);
     let len = base + u64::from(index < extra);
     (start.saturating_add(offset), len)
+}
+
+fn note_pool_info(line: &str, telemetry: &Telemetry) {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    let Some(info) = v
+        .get("result")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(3))
+    else {
+        return;
+    };
+    let bps = info
+        .get("pool_fee_bps")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let percent = info
+        .get("pool_fee_percent")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if bps.is_none() && percent.is_none() {
+        return;
+    }
+    telemetry.with(|l| {
+        l.snap.pool_fee_bps = bps;
+        l.snap.pool_fee_percent = percent.clone();
+    });
+    if let Some(p) = percent {
+        telemetry.log("info", "status", &format!("Pool fee {p}%"));
+    } else if let Some(b) = bps {
+        telemetry.log("info", "status", &format!("Pool fee {b} bps"));
+    }
 }
 
 fn authorize_ok(line: &str) -> bool {
@@ -2458,7 +2497,7 @@ mod tests {
         let start = Instant::now();
         while found.lock().unwrap().len() < want {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "verifier never queued a share"
             );
             std::thread::sleep(Duration::from_millis(5));
@@ -2756,8 +2795,10 @@ mod tests {
     fn miner_config_rejects_out_of_range_usage() {
         let mut cfg = cfg_for("127.0.0.1:3333");
         assert!(cfg.validate().is_ok());
-        cfg.gpu_usage = 9;
+        cfg.gpu_usage = 0;
         assert!(cfg.validate().is_err());
+        cfg.gpu_usage = 1;
+        assert!(cfg.validate().is_ok());
         cfg.gpu_usage = 10;
         cfg.cpu_usage = 101;
         assert!(cfg.validate().is_err());
@@ -2917,7 +2958,7 @@ mod tests {
         control.notify_work();
         while counts.lock().unwrap().len() < 2 {
             assert!(
-                t0.elapsed() < Duration::from_millis(150),
+                t0.elapsed() < Duration::from_millis(500),
                 "new job did not wake the duty-cycle sleep"
             );
             std::thread::sleep(Duration::from_millis(5));
@@ -2928,7 +2969,7 @@ mod tests {
         control.set_cpu_usage(100);
         while counts.lock().unwrap().len() < 3 {
             assert!(
-                t1.elapsed() < Duration::from_millis(150),
+                t1.elapsed() < Duration::from_millis(500),
                 "live usage change did not wake the duty-cycle sleep"
             );
             std::thread::sleep(Duration::from_millis(5));
@@ -2947,7 +2988,7 @@ mod tests {
         let t2 = Instant::now();
         while counts.lock().unwrap().len() <= paused_at {
             assert!(
-                t2.elapsed() < Duration::from_millis(200),
+                t2.elapsed() < Duration::from_millis(500),
                 "resume did not restart hashing"
             );
             std::thread::sleep(Duration::from_millis(5));

@@ -12,15 +12,23 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Lowest usage the slider and CLI accept.
-pub const MIN_USAGE: u8 = 10;
+pub const MIN_USAGE: u8 = 1;
 /// Full speed. No artificial sleep and no batch scaling.
 pub const MAX_USAGE: u8 = 100;
 /// Default when nothing is saved.
 pub const DEFAULT_USAGE: u8 = 100;
+/// 10% preset.
+pub const PRESET_10: u8 = 10;
+/// 25% preset.
+pub const PRESET_25: u8 = 25;
 /// Light preset for desktop use.
 pub const PRESET_LIGHT: u8 = 30;
+/// 50% preset.
+pub const PRESET_50: u8 = 50;
 /// Balanced preset.
 pub const PRESET_BALANCED: u8 = 65;
+/// 80% preset.
+pub const PRESET_80: u8 = 80;
 /// Full preset.
 pub const PRESET_FULL: u8 = 100;
 /// Floor for a throttled GPU dispatch. Short enough to yield, large enough that
@@ -31,7 +39,7 @@ const PACE_WORK_CAP: Duration = Duration::from_secs(2);
 /// Upper bound on one idle slice so a usage change is never stuck behind a long sleep.
 const PACE_IDLE_CAP: Duration = Duration::from_millis(1_000);
 
-/// Clamp a raw percent into `10..=100`.
+/// Clamp a raw percent into `1..=100`.
 pub fn clamp_usage(raw: u32) -> u8 {
     raw.clamp(u32::from(MIN_USAGE), u32::from(MAX_USAGE)) as u8
 }
@@ -171,16 +179,24 @@ mod tests {
     #[test]
     fn clamp_usage_bounds_slider_and_cli_values() {
         assert_eq!(clamp_usage(0), MIN_USAGE);
-        assert_eq!(clamp_usage(9), MIN_USAGE);
+        assert_eq!(clamp_usage(1), 1);
+        assert_eq!(clamp_usage(9), 9);
         assert_eq!(clamp_usage(10), 10);
+        assert_eq!(clamp_usage(25), PRESET_25);
         assert_eq!(clamp_usage(30), PRESET_LIGHT);
+        assert_eq!(clamp_usage(50), PRESET_50);
         assert_eq!(clamp_usage(65), PRESET_BALANCED);
+        assert_eq!(clamp_usage(80), PRESET_80);
         assert_eq!(clamp_usage(100), PRESET_FULL);
         assert_eq!(clamp_usage(101), MAX_USAGE);
         assert_eq!(clamp_usage(1_000), MAX_USAGE);
-        assert!(parse_usage(9).is_err());
+        assert!(parse_usage(0).is_err());
         assert!(parse_usage(101).is_err());
+        assert_eq!(parse_usage(1).unwrap(), 1);
         assert_eq!(parse_usage(10).unwrap(), 10);
+        assert_eq!(parse_usage(25).unwrap(), 25);
+        assert_eq!(parse_usage(50).unwrap(), 50);
+        assert_eq!(parse_usage(80).unwrap(), 80);
         assert_eq!(parse_usage(100).unwrap(), 100);
     }
 
@@ -191,11 +207,15 @@ mod tests {
         assert_eq!(scaled_cpu_batch(32, 100), 32);
         assert_eq!(scaled_gpu_batch(gpu, 50), gpu / 2);
         assert_eq!(scaled_gpu_batch(gpu, 10), gpu / 10);
+        assert_eq!(scaled_gpu_batch(gpu, 25), gpu / 4);
+        assert_eq!(scaled_gpu_batch(gpu, 80), gpu * 80 / 100);
         assert!(scaled_gpu_batch(gpu, 10) >= MIN_GPU_BATCH);
         assert_eq!(scaled_gpu_batch(1 << 16, 10), 1 << 16);
         assert_eq!(scaled_cpu_batch(32, 10), 3);
         assert_eq!(scaled_cpu_batch(1, 10), 1);
         assert_eq!(scaled_cpu_batch(32, 50), 16);
+        assert_eq!(scaled_cpu_batch(32, 25), 8);
+        assert_eq!(scaled_cpu_batch(100, 1), 1);
     }
 
     #[test]
@@ -205,6 +225,8 @@ mod tests {
         assert_eq!(idle_after_work(Duration::ZERO, 50), Duration::ZERO);
         assert_eq!(idle_after_work(work, 50), Duration::from_millis(100));
         assert_eq!(idle_after_work(work, 25), Duration::from_millis(300));
+        assert_eq!(idle_after_work(work, 80), Duration::from_millis(25));
+        assert_eq!(idle_after_work(work, 10), Duration::from_millis(900));
         let light = idle_after_work(work, 30);
         assert!(light >= Duration::from_millis(233) && light <= Duration::from_millis(234));
         assert_eq!(
@@ -241,7 +263,7 @@ mod tests {
         assert_eq!(loaded.gpu_usage, 65);
         assert_eq!(loaded.cpu_usage, 30);
 
-        std::fs::write(&path, r#"{"gpu_usage":3,"cpu_usage":250}"#).unwrap();
+        std::fs::write(&path, r#"{"gpu_usage":0,"cpu_usage":250}"#).unwrap();
         let clamped = load_prefs(&path);
         assert_eq!(clamped.gpu_usage, MIN_USAGE);
         assert_eq!(clamped.cpu_usage, MAX_USAGE);
