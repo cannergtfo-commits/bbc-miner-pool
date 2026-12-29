@@ -4,6 +4,39 @@ use bbc_crypto::sig::signing::MlDsa65Keypair;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Load the instance payout key from a seed file or an encrypted keystore.
+pub fn load_payout_key(cfg: &crate::config::Config) -> Result<Option<MlDsa65Keypair>, String> {
+    if let Some(path) = cfg.payout_keystore.as_deref() {
+        let pw_path = cfg
+            .payout_password_file
+            .as_deref()
+            .ok_or("payout_keystore needs payout_password_file")?;
+        return Ok(Some(load_keystore(path, pw_path)?));
+    }
+    cfg.payout_key_file.as_deref().map(load_keypair).transpose()
+}
+
+fn load_keystore(path: &Path, password_file: &Path) -> Result<MlDsa65Keypair, String> {
+    check_key_permissions(path)?;
+    check_key_permissions(password_file)?;
+    let blob = std::fs::read(path).map_err(|e| format!("read keystore: {e}"))?;
+    let password = zeroize::Zeroizing::new(
+        std::fs::read(password_file).map_err(|e| format!("read password file: {e}"))?,
+    );
+    let password = trim_password(&password);
+    let seed = bbc_crypto::keystore::decrypt_seed(&blob, password)
+        .map_err(|_| "wrong password (or the keystore is damaged)".to_string())?;
+    Ok(MlDsa65Keypair::from_seed(seed.expose()))
+}
+
+fn trim_password(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b'\n' || bytes[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
 /// Read a 32-byte seed: raw 32 bytes, or 64 hex digits (optional trailing newline).
 pub fn load_keypair(path: &Path) -> Result<MlDsa65Keypair, String> {
     check_key_permissions(path)?;

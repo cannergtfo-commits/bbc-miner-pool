@@ -10,6 +10,7 @@
 )]
 
 pub mod config;
+pub mod fee;
 pub mod http;
 pub mod keys;
 pub mod payout;
@@ -238,10 +239,13 @@ impl Pool {
                 header.mix_hash = out.mix_hash;
                 let block_id = header.id().to_hex();
                 let shares = self.store.recent_shares(self.cfg.pplns_window)?;
-                let credits: Vec<(String, u128)> = pplns::split(work.reward, &shares)
-                    .into_iter()
-                    .map(|c| (c.address, c.amount))
-                    .collect();
+                let credits = credits_after_fee(
+                    work.reward,
+                    self.cfg.pool_fee_bps,
+                    self.cfg.fee_recipient(),
+                    &self.cfg.payout_address,
+                    &shares,
+                );
                 self.store.record_found_block(store::FoundBlock {
                     block_id: &block_id,
                     height: work.height,
@@ -295,7 +299,14 @@ impl Pool {
             "shares": s.shares,
             "blocks": s.blocks,
             "miners": s.miners,
-            "pool_fee_percent": 0,
+            "pool_fee_percent": fee_percent_json(self.cfg.pool_fee_bps),
+            "pool_fee_bps": self.cfg.pool_fee_bps,
+            "fee_address": self.cfg.fee_recipient(),
+            "pool_name": self.cfg.pool_name,
+            "pool_tagline": self.cfg.pool_tagline,
+            "public_url": self.cfg.public_url,
+            "explorer_url": self.cfg.explorer_url,
+            "worker_namespace": self.cfg.worker_namespace,
             "payout_threshold": self.cfg.payout_threshold,
             "stratum": self.gpu_endpoint(),
             "stratum_cpu": self.cpu_endpoint(),
@@ -358,11 +369,13 @@ impl Pool {
     /// Plain-text discovery document for agents (`GET /llms.txt`).
     pub fn llms_txt(&self) -> String {
         let gpu = self.gpu_endpoint();
-        let mut out = String::from(
-            "# BBC Pool\n\
-             > Blazar Bot Chain mining pool. 0% fee. Stratum v1 over TCP.\n\
+        let fee_pct = fee::fee_percent_string(self.cfg.pool_fee_bps);
+        let mut out = format!(
+            "# {}\n\
+             > {} mining pool. {}% fee. Stratum v1 over TCP.\n\
              \n\
              ## Connect\n",
+            self.cfg.pool_name, self.cfg.pool_tagline, fee_pct
         );
         out.push_str(&format!(
             "- GPU / high hashrate: {gpu} (start difficulty {})\n",
@@ -485,7 +498,8 @@ impl Pool {
                 "minimumPayment": base_units_to_bbc(threshold),
                 "payoutScheme": "PPLNS",
             },
-            "poolFeePercent": 0,
+            "poolFeePercent": fee_percent_json(self.cfg.pool_fee_bps),
+            "poolFeeBps": self.cfg.pool_fee_bps,
             "poolStats": {
                 "connectedMiners": connected,
                 "poolHashrate": pool_hashrate,
@@ -559,6 +573,16 @@ const NETWORK_WINDOW_BLOCKS: u64 = 60;
 /// Base units (18 decimals) to BBC as a JSON number.
 fn base_units_to_bbc(v: u128) -> f64 {
     v as f64 / 1e18
+}
+
+/// Fee percent as a JSON number. `0` bps stays the integer `0` so existing clients
+/// keep seeing the same value.
+fn fee_percent_json(bps: u16) -> Value {
+    if bps == 0 {
+        json!(0)
+    } else {
+        json!(f64::from(bps) / 100.0)
+    }
 }
 
 /// Network difficulty (expected hashes per block) from a target:
@@ -644,6 +668,42 @@ pub fn credited_difficulty(
         return Some(prev.max(1));
     }
     None
+}
+
+/// Payout address from a Stratum user name. Optional `namespace.` prefix is stripped.
+pub fn authorize_user<'a>(user: &'a str, namespace: &str) -> &'a str {
+    let rest = if !namespace.is_empty() {
+        user.strip_prefix(namespace)
+            .and_then(|s| s.strip_prefix('.'))
+            .unwrap_or(user)
+    } else {
+        user
+    };
+    rest.split('.').next().unwrap_or(rest)
+}
+
+/// Apply the pool fee, then PPLNS-split the remainder. Fee stays on the payout wallet
+/// when `fee_address == payout_address`; otherwise it is credited to `fee_address`.
+pub fn credits_after_fee(
+    reward: u128,
+    bps: u16,
+    fee_address: &str,
+    payout_address: &str,
+    shares: &[(String, u64)],
+) -> Vec<(String, u128)> {
+    let (fee, miner_reward) = fee::split_reward(reward, bps);
+    let mut credits: Vec<(String, u128)> = pplns::split(miner_reward, shares)
+        .into_iter()
+        .map(|c| (c.address, c.amount))
+        .collect();
+    if fee > 0 && fee_address != payout_address {
+        if let Some((_, amount)) = credits.iter_mut().find(|(a, _)| a == fee_address) {
+            *amount = amount.saturating_add(fee);
+        } else {
+            credits.push((fee_address.to_string(), fee));
+        }
+    }
+    credits
 }
 
 /// Canonicalize and reject zero / payout-contract miner addresses.
@@ -812,7 +872,17 @@ fn handle_stratum(
     match req.method.as_str() {
         "mining.subscribe" => Ok(Some(StratumResponse {
             id: req.id.clone(),
-            result: Some(json!([[["mining.notify", "bbc-pool"]], "00", 0])),
+            result: Some(json!([
+                [["mining.notify", "bbc-pool"]],
+                "00",
+                0,
+                {
+                    "pool_name": pool.cfg.pool_name,
+                    "pool_fee_bps": pool.cfg.pool_fee_bps,
+                    "pool_fee_percent": fee::fee_percent_string(pool.cfg.pool_fee_bps),
+                    "worker_namespace": pool.cfg.worker_namespace,
+                }
+            ])),
             error: None,
         })),
         "mining.authorize" => {
@@ -824,7 +894,7 @@ fn handle_stratum(
                 }));
             }
             let user = req.params.first().and_then(Value::as_str).unwrap_or("");
-            let addr = user.split('.').next().unwrap_or(user);
+            let addr = authorize_user(user, &pool.cfg.worker_namespace);
             match authorize_miner(addr, pool.cfg.payout_contract.as_deref()) {
                 Ok(canonical) => {
                     session.authorized_once = true;
@@ -1515,8 +1585,8 @@ fn payouts_from_batch(batch: &PayoutBatch) -> Result<Vec<Payout>, String> {
 /// Dry-run or live payout pass. Live mode broadcasts only when `dry_run_payouts` is false.
 pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
     let live = !pool.cfg.dry_run_payouts;
-    if live && (pool.cfg.payout_contract.is_none() || pool.cfg.payout_key_file.is_none()) {
-        return Err("live payouts need payout_contract and payout_key_file".into());
+    if live && (pool.cfg.payout_contract.is_none() || !pool.cfg.has_payout_key()) {
+        return Err("live payouts need payout_contract and a payout key".into());
     }
     let contract = pool
         .cfg
@@ -1525,12 +1595,7 @@ pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
         .map(decode_mainnet)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let kp = pool
-        .cfg
-        .payout_key_file
-        .as_deref()
-        .map(keys::load_keypair)
-        .transpose()?;
+    let kp = keys::load_payout_key(&pool.cfg)?;
 
     if let Some(pending) = pool.store.pending_batch()? {
         if pending.status == "prepared" && pending.signed_tx.is_none() {
@@ -1612,10 +1677,10 @@ pub fn run_payouts(pool: &Pool) -> Result<usize, String> {
             continue;
         }
         let Some(kp) = kp.as_ref() else {
-            return Err("live payouts need payout_contract and payout_key_file".into());
+            return Err("live payouts need payout_contract and a payout key".into());
         };
         let Some(contract) = contract else {
-            return Err("live payouts need payout_contract and payout_key_file".into());
+            return Err("live payouts need payout_contract and a payout key".into());
         };
         let info = pool.rpc.chain_info().map_err(|e| e.to_string())?;
         let height = info
@@ -1762,6 +1827,47 @@ mod tests {
         assert!(authorize_miner(&zero, Some(&contract)).is_err());
         assert!(authorize_miner(&contract, Some(&contract)).is_err());
         assert_eq!(authorize_miner(&honest, Some(&contract)).unwrap(), honest);
+    }
+
+    #[test]
+    fn authorize_user_strips_optional_namespace() {
+        let honest = encode_mainnet(&Address([0x42; 32]));
+        let plain = format!("{honest}.rig1");
+        assert_eq!(authorize_user(&plain, ""), honest);
+        assert_eq!(authorize_user(&plain, "pool2"), honest);
+        let namespaced = format!("pool2.{honest}.rig1");
+        assert_eq!(authorize_user(&namespaced, "pool2"), honest);
+        assert_eq!(authorize_user(&namespaced, ""), "pool2");
+    }
+
+    #[test]
+    fn credits_after_fee_keep_the_sum_invariant() {
+        let payout = encode_mainnet(&Address([0x42; 32]));
+        let miner_a = encode_mainnet(&Address([0x43; 32]));
+        let miner_b = encode_mainnet(&Address([0x44; 32]));
+        let shares = vec![(miner_a.clone(), 3u64), (miner_b.clone(), 1)];
+        let reward = 1_000_000u128;
+
+        let zero = credits_after_fee(reward, 0, &payout, &payout, &shares);
+        let zero_sum: u128 = zero.iter().map(|c| c.1).sum();
+        assert_eq!(zero_sum, reward);
+
+        let (fee, miner_reward) = fee::split_reward(reward, 10);
+        assert_eq!(fee, 1_000);
+        let kept = credits_after_fee(reward, 10, &payout, &payout, &shares);
+        let kept_sum: u128 = kept.iter().map(|c| c.1).sum();
+        assert_eq!(kept_sum, miner_reward);
+        assert_eq!(kept_sum.saturating_add(fee), reward);
+        assert!(kept.iter().all(|(a, _)| a != &payout));
+
+        let other = encode_mainnet(&Address([0x55; 32]));
+        let paid = credits_after_fee(reward, 10, &other, &payout, &shares);
+        let paid_sum: u128 = paid.iter().map(|c| c.1).sum();
+        assert_eq!(paid_sum, reward);
+        assert_eq!(
+            paid.iter().find(|(a, _)| a == &other).map(|c| c.1),
+            Some(fee)
+        );
     }
 
     #[test]
@@ -2059,6 +2165,16 @@ mod tests {
             public_host: "pool.blazarforce.net".into(),
             stats_bind: "127.0.0.1:0".into(),
             db_path: db,
+            state_dir: None,
+            pool_name: "BBC Pool".into(),
+            pool_tagline: "Blazar Bot Chain".into(),
+            worker_namespace: String::new(),
+            public_url: String::new(),
+            explorer_url: "https://explorer.blazarforce.net".into(),
+            pool_fee_bps: 0,
+            fee_address: None,
+            payout_keystore: None,
+            payout_password_file: None,
             tls_cert: None,
             tls_key: None,
             payout_threshold: "1000000000000000".into(),

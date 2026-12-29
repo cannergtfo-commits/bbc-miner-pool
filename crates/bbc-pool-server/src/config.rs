@@ -27,9 +27,35 @@ pub struct Config {
     /// Stats HTTP bind.
     #[serde(default = "default_stats")]
     pub stats_bind: String,
-    /// SQLite path.
+    /// SQLite path. Relative paths are resolved against [`Self::state_dir`] when set.
     #[serde(default = "default_db")]
     pub db_path: PathBuf,
+    /// Instance state directory. Relative `db_path` values join this directory.
+    pub state_dir: Option<PathBuf>,
+    /// Dashboard and API display name.
+    #[serde(default = "default_pool_name")]
+    pub pool_name: String,
+    /// Dashboard subtitle.
+    #[serde(default = "default_pool_tagline")]
+    pub pool_tagline: String,
+    /// Optional Stratum user prefix (`namespace.bbc1….worker`). Empty keeps today's form.
+    #[serde(default)]
+    pub worker_namespace: String,
+    /// Public HTTPS origin for this instance (`https://pool2.example`). Empty derives from `public_host`.
+    #[serde(default)]
+    pub public_url: String,
+    /// Explorer origin used in operator docs and stats (`https://explorer.example`).
+    #[serde(default = "default_explorer")]
+    pub explorer_url: String,
+    /// Pool fee in basis points. Default 0 keeps the existing pool at 0%.
+    #[serde(default)]
+    pub pool_fee_bps: u16,
+    /// Address that receives the pool fee. Defaults to `payout_address`.
+    pub fee_address: Option<String>,
+    /// Encrypted BBCKEYS1 payout keystore (never logged). Alternative to `payout_key_file`.
+    pub payout_keystore: Option<PathBuf>,
+    /// Password file for `payout_keystore` (mode 0600, never logged).
+    pub payout_password_file: Option<PathBuf>,
     /// Optional TLS cert PEM.
     pub tls_cert: Option<PathBuf>,
     /// Optional TLS key PEM.
@@ -108,6 +134,15 @@ fn default_stats() -> String {
 }
 fn default_db() -> PathBuf {
     PathBuf::from("pool.sqlite")
+}
+fn default_pool_name() -> String {
+    "BBC Pool".into()
+}
+fn default_pool_tagline() -> String {
+    "Blazar Bot Chain".into()
+}
+fn default_explorer() -> String {
+    "https://explorer.blazarforce.net".into()
 }
 fn default_threshold() -> String {
     "1000000000000000".into()
@@ -233,7 +268,72 @@ impl Config {
         if !self.cpu_stratum_bind.is_empty() && self.cpu_stratum_bind == self.stratum_bind {
             return Err("cpu_stratum_bind must differ from stratum_bind".into());
         }
+        self.pool_name = self.pool_name.trim().to_string();
+        if self.pool_name.is_empty() {
+            self.pool_name = default_pool_name();
+        }
+        self.pool_tagline = self.pool_tagline.trim().to_string();
+        if self.pool_tagline.is_empty() {
+            self.pool_tagline = default_pool_tagline();
+        }
+        self.worker_namespace = self.worker_namespace.trim().to_string();
+        if !self.worker_namespace.is_empty()
+            && (self.worker_namespace.len() > 32
+                || !self
+                    .worker_namespace
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        {
+            return Err("worker_namespace must be 1–32 letters, digits, '-' or '_'".into());
+        }
+        self.public_url = self.public_url.trim().trim_end_matches('/').to_string();
+        if self.public_url.is_empty() {
+            self.public_url = format!("https://{}", self.public_host);
+        }
+        self.explorer_url = self.explorer_url.trim().trim_end_matches('/').to_string();
+        if self.explorer_url.is_empty() {
+            self.explorer_url = default_explorer();
+        }
+        if self.pool_fee_bps > crate::fee::MAX_FEE_BPS {
+            return Err(format!(
+                "pool_fee_bps must be between 0 and {}",
+                crate::fee::MAX_FEE_BPS
+            ));
+        }
+        let fee_raw = self
+            .fee_address
+            .clone()
+            .unwrap_or_else(|| self.payout_address.clone());
+        let (fee_addr, fee_canonical) =
+            canonical_mainnet(&fee_raw).map_err(|e| format!("fee_address: {e}"))?;
+        if is_zero_address(&fee_addr) {
+            return Err("fee_address must not be the zero address".into());
+        }
+        self.fee_address = Some(fee_canonical);
+        if self.payout_key_file.is_some() && self.payout_keystore.is_some() {
+            return Err("set payout_key_file or payout_keystore, not both".into());
+        }
+        if self.payout_keystore.is_some() && self.payout_password_file.is_none() {
+            return Err("payout_keystore needs payout_password_file".into());
+        }
+        if let Some(dir) = &self.state_dir
+            && self.db_path.is_relative()
+        {
+            self.db_path = dir.join(&self.db_path);
+        }
         Ok(())
+    }
+
+    /// Canonical fee recipient (always set after [`Self::validate`]).
+    pub fn fee_recipient(&self) -> &str {
+        self.fee_address
+            .as_deref()
+            .unwrap_or(self.payout_address.as_str())
+    }
+
+    /// Whether live payouts have a configured signing key.
+    pub fn has_payout_key(&self) -> bool {
+        self.payout_key_file.is_some() || self.payout_keystore.is_some()
     }
 
     /// Whether the CPU / AI-agent Stratum port is enabled.
@@ -267,6 +367,63 @@ mod tests {
         assert_eq!(cfg.cpu_stratum_bind, "0.0.0.0:3334");
         assert_eq!(cfg.public_host, "pool.blazarforce.net");
         assert!(cfg.cpu_port_enabled());
+        assert_eq!(cfg.pool_fee_bps, 0);
+        assert_eq!(cfg.pool_name, "BBC Pool");
+        assert!(cfg.worker_namespace.is_empty());
+    }
+
+    #[test]
+    fn two_instance_configs_do_not_share_identity() {
+        let a = bbc_pool_protocol::encode_mainnet(&bbc_crypto::Address([0x11; 32]));
+        let b = bbc_pool_protocol::encode_mainnet(&bbc_crypto::Address([0x22; 32]));
+        let ca = bbc_pool_protocol::encode_mainnet(&bbc_crypto::Address([0x33; 32]));
+        let cb = bbc_pool_protocol::encode_mainnet(&bbc_crypto::Address([0x44; 32]));
+        let mut one: Config = toml::from_str(&format!(
+            r#"
+            payout_address = "{a}"
+            payout_contract = "{ca}"
+            db_path = "pool-a.sqlite"
+            stratum_bind = "0.0.0.0:3333"
+            cpu_stratum_bind = "0.0.0.0:3334"
+            stats_bind = "127.0.0.1:8080"
+            public_host = "pool.blazarforce.net"
+            "#
+        ))
+        .unwrap();
+        let mut two: Config = toml::from_str(&format!(
+            r#"
+            payout_address = "{b}"
+            payout_contract = "{cb}"
+            state_dir = "/var/lib/bbc-pool2"
+            db_path = "pool.sqlite"
+            stratum_bind = "0.0.0.0:3335"
+            cpu_stratum_bind = "0.0.0.0:3336"
+            stats_bind = "127.0.0.1:8081"
+            public_host = "pool2.blazarforce.net"
+            pool_name = "BBC Pool 2"
+            worker_namespace = "pool2"
+            pool_fee_bps = 10
+            fee_address = "{b}"
+            payout_keystore = "/var/lib/bbc-pool2/payout.keystore"
+            payout_password_file = "/var/lib/bbc-pool2/payout.pw"
+            "#
+        ))
+        .unwrap();
+        one.validate().unwrap();
+        two.validate().unwrap();
+        assert_ne!(one.payout_address, two.payout_address);
+        assert_ne!(one.payout_contract, two.payout_contract);
+        assert_ne!(one.db_path, two.db_path);
+        assert_eq!(two.db_path, PathBuf::from("/var/lib/bbc-pool2/pool.sqlite"));
+        assert_ne!(one.stratum_bind, two.stratum_bind);
+        assert_ne!(one.stats_bind, two.stats_bind);
+        assert_ne!(one.public_host, two.public_host);
+        assert_eq!(one.pool_fee_bps, 0);
+        assert_eq!(two.pool_fee_bps, 10);
+        assert_eq!(two.worker_namespace, "pool2");
+        assert_eq!(two.fee_recipient(), b);
+        assert!(two.has_payout_key());
+        assert!(!one.has_payout_key());
     }
 
     #[test]

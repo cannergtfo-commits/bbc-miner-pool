@@ -12,7 +12,7 @@ name = "bbc-pool-cli"
 path = "src/main.rs"
 
 [dependencies]
-bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-crypto = { workspace = true, features = ["signing", "keystore"] }
 bbc-pool-protocol = { workspace = true }
 bbc-sdk = { workspace = true }
 bbc-types = { workspace = true }
@@ -22,7 +22,7 @@ serde_json = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-crypto = { workspace = true, features = ["signing", "keystore"] }
 
 [lints]
 workspace = true

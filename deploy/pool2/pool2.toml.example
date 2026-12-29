@@ -1,0 +1,49 @@
+# Example config for a second, independent pool instance.
+# Copy to pool2.toml on the target host and replace every placeholder.
+# Do not reuse pool #1's payout address, contract, database, ports, or keystore.
+
+rpc_url = "http://127.0.0.1:8645/rpc"
+events_url = "http://127.0.0.1:8645/v1/events"
+
+# NEW payout wallet for pool #2. Generate it on this host; never commit it.
+payout_address = "bbc1REPLACE_WITH_POOL2_PAYOUT_ADDRESS"
+payout_contract = "bbc1REPLACE_WITH_POOL2_CONTRACT"
+payout_keystore = "/var/lib/bbc-pool2/payout.keystore"
+payout_password_file = "/var/lib/bbc-pool2/payout.pw"
+
+# Distinct ports so this instance does not collide with pool #1 (3333/3334/8080).
+stratum_bind = "0.0.0.0:3335"
+cpu_stratum_bind = "0.0.0.0:3336"
+stats_bind = "127.0.0.1:8081"
+
+public_host = "pool2.blazarforce.net"
+public_url = "https://pool2.blazarforce.net"
+explorer_url = "https://explorer.blazarforce.net"
+pool_name = "BBC Pool 2"
+pool_tagline = "Blazar Bot Chain"
+worker_namespace = "pool2"
+
+state_dir = "/var/lib/bbc-pool2"
+db_path = "pool.sqlite"
+
+# 10 bps = 0.1%. Taken from each block reward before the PPLNS split.
+# The fee stays on fee_address so it can cover payout gas. Pool #1 stays at 0.
+pool_fee_bps = 10
+fee_address = "bbc1REPLACE_WITH_POOL2_PAYOUT_ADDRESS"
+
+payout_threshold = "1000000000000000"
+dry_run_payouts = true
+start_difficulty = 65536
+cpu_start_difficulty = 1024
+min_difficulty = 1
+max_difficulty = 281474976710656
+vardiff_shares_per_min = 12
+pplns_window = 2000
+poll_ms = 2000
+max_connections = 2048
+max_connections_per_ip = 32
+auth_timeout_secs = 15
+idle_timeout_secs = 300
+max_line_bytes = 16384
+max_seen_shares = 65536
+stats_miner_limit = 500

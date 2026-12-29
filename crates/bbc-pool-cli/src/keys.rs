@@ -4,6 +4,56 @@ use bbc_crypto::sig::signing::MlDsa65Keypair;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Create a BBCKEYS1 keystore. Prints nothing secret.
+pub fn create_keystore(out: &Path, password_file: &Path) -> Result<(), String> {
+    check_key_permissions(password_file)?;
+    if out.exists() {
+        return Err("keystore already exists".into());
+    }
+    let password = Zeroizing::new(std::fs::read(password_file).map_err(|e| e.to_string())?);
+    let password = trim_nl(&password);
+    if password.len() < 12 {
+        return Err("password must be at least 12 characters".into());
+    }
+    let kp = MlDsa65Keypair::generate().map_err(|e| e.to_string())?;
+    let blob = bbc_crypto::keystore::encrypt_seed(
+        &kp.secret_seed(),
+        password,
+        bbc_crypto::keystore::KdfParams::DEFAULT,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(out, blob).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Decrypt a BBCKEYS1 keystore.
+pub fn load_keystore(path: &Path, password_file: &Path) -> Result<MlDsa65Keypair, String> {
+    check_key_permissions(path)?;
+    check_key_permissions(password_file)?;
+    let blob = std::fs::read(path).map_err(|e| format!("read keystore: {e}"))?;
+    let password = Zeroizing::new(std::fs::read(password_file).map_err(|e| e.to_string())?);
+    let seed = bbc_crypto::keystore::decrypt_seed(&blob, trim_nl(&password))
+        .map_err(|_| "wrong password (or the keystore is damaged)".to_string())?;
+    Ok(MlDsa65Keypair::from_seed(seed.expose()))
+}
+
+fn trim_nl(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b'\n' || bytes[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
 /// Read a 32-byte seed: raw 32 bytes, or 64 hex digits (optional trailing newline).
 pub fn load_keypair(path: &Path) -> Result<MlDsa65Keypair, String> {
     check_key_permissions(path)?;

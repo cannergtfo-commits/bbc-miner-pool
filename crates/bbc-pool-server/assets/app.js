@@ -51,6 +51,15 @@
     $('s-workers').textContent = String(st.active_workers != null ? st.active_workers : (st.workers || 0));
     $('s-height').textContent = String(st.height || 0);
     $('s-fee').textContent = String(st.pool_fee_percent != null ? st.pool_fee_percent : 0) + '%';
+    if (st.pool_name) {
+      const name = $('pool-name');
+      if (name) name.textContent = st.pool_name;
+      document.title = st.pool_name;
+    }
+    if (st.pool_tagline) {
+      const tag = $('pool-tagline');
+      if (tag) tag.textContent = st.pool_tagline;
+    }
     $('s-threshold').textContent = fmtBbc(st.payout_threshold);
     $('s-threshold-sub').textContent = 'BBC';
     $('s-maturity').textContent = String(st.maturity_blocks || MATURITY);

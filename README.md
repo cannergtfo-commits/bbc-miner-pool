@@ -29,7 +29,7 @@ Use `--backend cpu` when the machine has no OpenCL GPU.
 
 ### GPU usage, presets, and pause
 
-The desktop UI has a **GPU usage** slider from 10% to 100% (default 100%) with **Light · 30%**, **Balanced · 65%**, and **Full · 100%** presets. CPU mining has the same usage slider plus the existing thread-count control. Move the slider while mining: the miner keeps the Stratum connection and applies the new load on the next dispatch. **Pause** stops hashing without dropping the pool connection; **Resume** continues.
+The desktop UI has a **GPU usage** slider from 1% to 100% (default 100%) with **10%**, **25%**, **50%**, **80%**, and **100%** presets. CPU mining has the same usage slider plus the existing thread-count control. Move the slider while mining: the miner keeps the Stratum connection and applies the new load on the next dispatch. **Pause** stops hashing without dropping the pool connection; **Resume** continues.
 
 At 100% the miner keeps the full GPU batch and inserts no sleep. Below 100% it shortens each dispatch and sleeps between kernel launches so average GPU load and temperatures drop and the desktop stays responsive. A new job, a live slider change, Pause, or Stop wakes that sleep immediately so stale work is not mined. The UI and logs show the active usage percent.
 
@@ -40,7 +40,17 @@ bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1q... --backend ope
 bbc-pool-miner --pool pool.blazarforce.net:3334 --address bbc1q... --backend cpu --threads 2 --cpu-usage 30
 ```
 
-`--gpu-usage` and `--cpu-usage` accept `10`–`100`. The last value is saved in the miner data folder (`miner-prefs.json` next to the UI `settings.json`) and reused when the flag is omitted.
+`--gpu-usage` and `--cpu-usage` accept `1`–`100`. The last value is saved in the miner data folder (`miner-prefs.json` next to the UI `settings.json`) and reused when the flag is omitted.
+
+Optional wallet commands (mining with only `--address` is unchanged):
+
+```sh
+bbc-pool-miner wallet create
+bbc-pool-miner receive
+bbc-pool-miner send --to bbc1… --amount 1.5
+```
+
+See [docs/WALLET.md](docs/WALLET.md). A second pool instance is documented in [docs/POOL2.md](docs/POOL2.md).
 
 ## CPU / AI Agent quickstart
 
@@ -184,6 +194,7 @@ The server:
 - stores workers, shares, rounds/blocks, and PPLNS credits in SQLite
 - verifies each found block with `bbc_getBlock` before the 120-block maturity credit becomes payable; orphaned blocks are reversed and never paid from reserves
 - serves the public dashboard at `GET /` and read-only JSON at `GET /stats` and `GET /api/miner/<bbc1…>`
+- takes `pool_fee_bps` from each block reward before PPLNS (default `0`; pool #2 example uses `10` = 0.1%) and reports the fee on `/stats`, `/api/pools`, the dashboard, and the Stratum subscribe reply
 
 Payouts default to dry-run (`dry_run_payouts = true`). Dry-run does not increment the persisted batch id. When a contract address and key file are configured, each batch is simulated with `bbc_simulate` and must report `ok` and `status == "success"`. Live payouts (`dry_run_payouts = false`) persist the in-flight batch (batch id, nonce, recipients, txid, signed tx) before `bbc_sendRawTransaction`, then reconcile that batch against `bbc_getReceipt` / `bbc_getTransaction` / the sender nonce before creating another. Balances move from payable to pending in one SQLite transaction and from pending to paid only after a successful receipt. Invalid recipients are quarantined so they cannot stall honest miners. Do not put seed material in the config file itself.
 

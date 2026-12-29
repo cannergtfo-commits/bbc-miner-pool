@@ -1,22 +1,32 @@
 //! Thin Stratum pool miner. Connects to the pool, mines the assigned nonce partition,
-//! and submits shares. The payout address is a `bbc1…` account; the miner holds no key.
+//! and submits shares. The payout address is a `bbc1…` account; the miner holds no key
+//! unless the optional wallet commands are used.
 
+use bbc_pool_miner::wallet::{
+    DEFAULT_EXPLORER, confirm_tty, create_wallet, find_keystore, read_password, receive, send,
+};
 use bbc_pool_miner::{
     MinerConfig, MinerPrefs, SessionControl, Telemetry, default_data_dir, load_prefs, parse_usage,
     prefs_path, run_session, save_prefs,
 };
-use clap::Parser;
+use bbc_pool_protocol::rpc::RpcClient;
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "bbc-pool-miner", about = "BBC Stratum pool miner")]
+#[command(
+    name = "bbc-pool-miner",
+    about = "BBC Stratum pool miner",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Cli {
     /// Pool host:port.
     #[arg(long, default_value = "127.0.0.1:3333")]
     pool: String,
-    /// Mainnet payout address (`bbc1…`).
+    /// Mainnet payout address (`bbc1…`). Required to mine; unused by wallet commands.
     #[arg(long)]
-    address: String,
+    address: Option<String>,
     /// Worker name suffix.
     #[arg(long, default_value = "cpu0")]
     worker: String,
@@ -38,15 +48,93 @@ struct Cli {
     /// Nonces hashed per inner loop.
     #[arg(long, default_value_t = 32)]
     batch: u64,
-    /// GPU usage percent (10-100). Default: saved setting, or 100.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(10..=100))]
+    /// GPU usage percent (1-100). Default: saved setting, or 100.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     gpu_usage: Option<u8>,
-    /// CPU usage percent (10-100). Default: saved setting, or 100.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(10..=100))]
+    /// CPU usage percent (1-100). Default: saved setting, or 100.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     cpu_usage: Option<u8>,
-    /// Directory for saved usage prefs. Default: the desktop miner data folder.
+    /// Directory for saved usage prefs and optional wallets.
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Create an encrypted wallet. Mining can still use only `--address`.
+    Wallet {
+        #[command(subcommand)]
+        cmd: WalletCmd,
+    },
+    /// Show the wallet address and balance.
+    Receive {
+        /// Loopback node RPC.
+        #[arg(long, default_value = "http://127.0.0.1:8645/rpc")]
+        rpc: String,
+        /// Wallet address when several keystores exist.
+        #[arg(long)]
+        from: Option<String>,
+        /// Directory holding `wallets/`.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Alias for `receive`.
+    Address {
+        /// Loopback node RPC.
+        #[arg(long, default_value = "http://127.0.0.1:8645/rpc")]
+        rpc: String,
+        /// Wallet address when several keystores exist.
+        #[arg(long)]
+        from: Option<String>,
+        /// Directory holding `wallets/`.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Send BBC from the local wallet.
+    Send {
+        /// Destination `bbc1…` address.
+        #[arg(long)]
+        to: String,
+        /// Amount in BBC (up to 18 decimals).
+        #[arg(long)]
+        amount: String,
+        /// Loopback node RPC.
+        #[arg(long, default_value = "http://127.0.0.1:8645/rpc")]
+        rpc: String,
+        /// Wallet address when several keystores exist.
+        #[arg(long)]
+        from: Option<String>,
+        /// Skip the confirmation prompt.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// Read the wallet password from the first line of stdin.
+        #[arg(long, default_value_t = false)]
+        password_stdin: bool,
+        /// Do not poll confirmations after broadcast.
+        #[arg(long, default_value_t = false)]
+        no_wait: bool,
+        /// Explorer origin.
+        #[arg(long, default_value = DEFAULT_EXPLORER)]
+        explorer: String,
+        /// Directory holding `wallets/`.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum WalletCmd {
+    /// Create a new encrypted keystore.
+    Create {
+        /// Read the wallet password from the first line of stdin.
+        #[arg(long, default_value_t = false)]
+        password_stdin: bool,
+        /// Directory holding `wallets/`.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -59,8 +147,101 @@ fn main() {
     }
 }
 
+fn data_dir(cli_dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    cli_dir
+        .or_else(default_data_dir)
+        .ok_or_else(|| "cannot determine the miner data directory; pass --data-dir".into())
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    match cli.cmd {
+        Some(Cmd::Wallet {
+            cmd:
+                WalletCmd::Create {
+                    password_stdin,
+                    data_dir: dir,
+                },
+        }) => {
+            let data = data_dir(dir.or(cli.data_dir))?;
+            let password = read_password(password_stdin)?;
+            let confirm = if password_stdin {
+                password.clone()
+            } else {
+                eprint!("Confirm password: ");
+                read_password(false)?
+            };
+            if *password != *confirm {
+                return Err("the two passwords do not match".into());
+            }
+            let (address, path) = create_wallet(&data, &password)?;
+            println!("address: {address}");
+            println!("keystore: {}", path.display());
+            println!(
+                "Back up the keystore and the password separately. Mining can still use only --address."
+            );
+            Ok(())
+        }
+        Some(Cmd::Receive {
+            rpc,
+            from,
+            data_dir: dir,
+        })
+        | Some(Cmd::Address {
+            rpc,
+            from,
+            data_dir: dir,
+        }) => {
+            let data = data_dir(dir.or(cli.data_dir))?;
+            let client = RpcClient::connect(&rpc).ok();
+            let text = receive(
+                client
+                    .as_ref()
+                    .map(|c| c as &dyn bbc_pool_miner::wallet::NodeRpc),
+                &data,
+                from.as_deref(),
+            )?;
+            print!("{text}");
+            Ok(())
+        }
+        Some(Cmd::Send {
+            to,
+            amount,
+            rpc,
+            from,
+            yes,
+            password_stdin,
+            no_wait,
+            explorer,
+            data_dir: dir,
+        }) => {
+            let data = data_dir(dir.or(cli.data_dir))?;
+            let _ = find_keystore(&data, from.as_deref())?;
+            let client = RpcClient::connect(&rpc).map_err(|e| e.to_string())?;
+            let password = read_password(password_stdin)?;
+            let text = send(
+                &client,
+                &data,
+                from.as_deref(),
+                &to,
+                &amount,
+                &password,
+                yes,
+                explorer.trim_end_matches('/'),
+                &mut confirm_tty,
+                !no_wait,
+            )?;
+            print!("{text}");
+            Ok(())
+        }
+        None => mine(cli),
+    }
+}
+
+fn mine(cli: Cli) -> Result<(), String> {
+    let address = cli
+        .address
+        .ok_or("--address is required to mine (wallet commands are optional)")?;
     let data = cli.data_dir.clone().or_else(default_data_dir);
     let saved = data
         .as_ref()
@@ -85,7 +266,7 @@ fn run() -> Result<(), String> {
     }
     let cfg = MinerConfig {
         pool: cli.pool,
-        address: cli.address,
+        address,
         worker: cli.worker,
         backend: cli.backend,
         threads: cli.threads,
@@ -114,6 +295,12 @@ fn run() -> Result<(), String> {
             }
             last = logs.len();
             let snap = tel.snapshot();
+            if let Some(fee) = &snap.pool_fee_percent {
+                eprintln!(
+                    "hashrate {:.2} H/s · GPU {}% · CPU {}% · pool fee {fee}%",
+                    snap.hashrate, snap.gpu_usage, snap.cpu_usage
+                );
+            }
             if matches!(snap.state.as_str(), "stopped" | "idle" | "error") {
                 break;
             }
@@ -151,18 +338,35 @@ mod tests {
         ]);
         assert_eq!(omitted.gpu_usage, None);
         assert_eq!(omitted.cpu_usage, None);
+        assert!(omitted.cmd.is_none());
     }
 
     #[test]
-    fn cli_rejects_usage_outside_10_to_100() {
+    fn cli_rejects_usage_outside_1_to_100() {
         let low = Cli::try_parse_from([
             "bbc-pool-miner",
             "--address",
             "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
             "--gpu-usage",
-            "9",
+            "0",
         ]);
         assert!(low.is_err());
+        let one = parse(&[
+            "bbc-pool-miner",
+            "--address",
+            "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+            "--gpu-usage",
+            "1",
+        ]);
+        assert_eq!(one.gpu_usage, Some(1));
+        let preset = parse(&[
+            "bbc-pool-miner",
+            "--address",
+            "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+            "--gpu-usage",
+            "25",
+        ]);
+        assert_eq!(preset.gpu_usage, Some(25));
         let high = Cli::try_parse_from([
             "bbc-pool-miner",
             "--address",
@@ -171,6 +375,21 @@ mod tests {
             "101",
         ]);
         assert!(high.is_err());
+    }
+
+    #[test]
+    fn wallet_subcommands_do_not_require_mine_address() {
+        let recv = parse(&["bbc-pool-miner", "receive"]);
+        assert!(matches!(recv.cmd, Some(Cmd::Receive { .. })));
+        let send = parse(&[
+            "bbc-pool-miner",
+            "send",
+            "--to",
+            "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+            "--amount",
+            "1.5",
+        ]);
+        assert!(matches!(send.cmd, Some(Cmd::Send { .. })));
     }
 
     #[test]
