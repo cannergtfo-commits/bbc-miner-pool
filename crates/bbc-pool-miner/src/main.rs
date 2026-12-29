@@ -5,11 +5,11 @@
 use bbc_pool_miner::wallet::{
     DEFAULT_EXPLORER, confirm_tty, create_wallet, find_keystore, read_password, receive, send,
 };
+use bbc_pool_miner::wallet_rpc::{DEFAULT_PUBLIC_RPC, SendRpc};
 use bbc_pool_miner::{
     MinerConfig, MinerPrefs, SessionControl, Telemetry, default_data_dir, load_prefs, parse_usage,
     prefs_path, run_session, save_prefs,
 };
-use bbc_pool_protocol::rpc::RpcClient;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -70,8 +70,8 @@ enum Cmd {
     },
     /// Show the wallet address and balance.
     Receive {
-        /// Loopback node RPC.
-        #[arg(long, default_value = "http://127.0.0.1:8645/rpc")]
+        /// Node RPC: the public HTTPS node, a local node (http://127.0.0.1:8645/rpc), or another https:// node.
+        #[arg(long, default_value = DEFAULT_PUBLIC_RPC)]
         rpc: String,
         /// Wallet address when several keystores exist.
         #[arg(long)]
@@ -82,8 +82,8 @@ enum Cmd {
     },
     /// Alias for `receive`.
     Address {
-        /// Loopback node RPC.
-        #[arg(long, default_value = "http://127.0.0.1:8645/rpc")]
+        /// Node RPC: the public HTTPS node, a local node (http://127.0.0.1:8645/rpc), or another https:// node.
+        #[arg(long, default_value = DEFAULT_PUBLIC_RPC)]
         rpc: String,
         /// Wallet address when several keystores exist.
         #[arg(long)]
@@ -100,8 +100,8 @@ enum Cmd {
         /// Amount in BBC (up to 18 decimals).
         #[arg(long)]
         amount: String,
-        /// Loopback node RPC.
-        #[arg(long, default_value = "http://127.0.0.1:8645/rpc")]
+        /// Node RPC: the public HTTPS node, a local node (http://127.0.0.1:8645/rpc), or another https:// node.
+        #[arg(long, default_value = DEFAULT_PUBLIC_RPC)]
         rpc: String,
         /// Wallet address when several keystores exist.
         #[arg(long)]
@@ -193,14 +193,26 @@ fn run() -> Result<(), String> {
             data_dir: dir,
         }) => {
             let data = data_dir(dir.or(cli.data_dir))?;
-            let client = RpcClient::connect(&rpc).ok();
-            let text = receive(
-                client
-                    .as_ref()
-                    .map(|c| c as &dyn bbc_pool_miner::wallet::NodeRpc),
-                &data,
-                from.as_deref(),
-            )?;
+            struct InvalidNode(String);
+            impl bbc_pool_miner::wallet::NodeRpc for InvalidNode {
+                fn call(
+                    &self,
+                    _method: &str,
+                    _params: serde_json::Value,
+                ) -> Result<serde_json::Value, String> {
+                    Err(self.0.clone())
+                }
+            }
+            let client = SendRpc::parse(&rpc);
+            let invalid;
+            let valid_or_invalid: &dyn bbc_pool_miner::wallet::NodeRpc = match &client {
+                Ok(c) => c,
+                Err(e) => {
+                    invalid = InvalidNode(e.clone());
+                    &invalid
+                }
+            };
+            let text = receive(Some(valid_or_invalid), &data, from.as_deref())?;
             print!("{text}");
             Ok(())
         }
@@ -217,7 +229,7 @@ fn run() -> Result<(), String> {
         }) => {
             let data = data_dir(dir.or(cli.data_dir))?;
             let _ = find_keystore(&data, from.as_deref())?;
-            let client = RpcClient::connect(&rpc).map_err(|e| e.to_string())?;
+            let client = SendRpc::parse(&rpc)?;
             let password = read_password(password_stdin)?;
             let text = send(
                 &client,
@@ -390,6 +402,34 @@ mod tests {
             "1.5",
         ]);
         assert!(matches!(send.cmd, Some(Cmd::Send { .. })));
+    }
+
+    #[test]
+    fn wallet_commands_default_to_public_rpc_and_keep_overrides() {
+        for command in ["receive", "address", "send"] {
+            let mut base = vec!["bbc-pool-miner", command];
+            if command == "send" {
+                base.extend([
+                    "--to",
+                    "bbc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqmql8k8",
+                    "--amount",
+                    "1",
+                ]);
+            }
+            let rpc = |args: &[&str]| match parse(args).cmd {
+                Some(
+                    Cmd::Receive { rpc, .. } | Cmd::Address { rpc, .. } | Cmd::Send { rpc, .. },
+                ) => rpc,
+                _ => String::new(),
+            };
+            assert_eq!(rpc(&base), "https://rpc.blazarforce.net/rpc");
+            for custom in ["http://127.0.0.1:8645/rpc", "https://node.example.com/rpc"] {
+                let mut args = base.clone();
+                args.extend(["--rpc", custom]);
+                assert_eq!(rpc(&args), custom);
+                assert!(SendRpc::parse(custom).is_ok());
+            }
+        }
     }
 
     #[test]

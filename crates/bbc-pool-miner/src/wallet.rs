@@ -128,13 +128,25 @@ pub fn receive(
             serde_json::json!({ "address": canonical }),
         ) {
             Ok(v) => {
-                let bal = v.get("balance").and_then(Value::as_str).unwrap_or("0");
-                let spend = v.get("spendable").and_then(Value::as_str).unwrap_or(bal);
-                out.push_str(&format!(
-                    "balance: {} BBC\nspendable: {} BBC\n",
-                    fmt_units(bal),
-                    fmt_units(spend)
-                ));
+                match v
+                    .get("base_units")
+                    .or_else(|| v.get("balance"))
+                    .and_then(Value::as_str)
+                {
+                    Some(bal) => {
+                        let spend = v
+                            .get("spendable_base_units")
+                            .or_else(|| v.get("spendable"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(bal);
+                        out.push_str(&format!(
+                            "balance: {} BBC\nspendable: {} BBC\n",
+                            fmt_units(bal),
+                            fmt_units(spend)
+                        ));
+                    }
+                    None => out.push_str("balance: unavailable (node returned no balance)\n"),
+                }
             }
             Err(e) => out.push_str(&format!("balance: unavailable ({e})\n")),
         }
@@ -237,7 +249,7 @@ pub fn send(
     drop(kp);
     let hex_tx = hex::encode(signed.to_canonical_bytes());
     let sim = rpc.call("bbc_simulate", serde_json::json!({ "tx": hex_tx }))?;
-    require_simulate_success(&sim).map_err(|e| e.to_string())?;
+    check_simulation(&sim)?;
     let gas_used = sim
         .get("gas_used")
         .and_then(Value::as_u64)
@@ -267,6 +279,24 @@ pub fn send(
     assert_no_secret(&out)?;
     let _ = signed;
     Ok(out)
+}
+
+fn check_simulation(sim: &Value) -> Result<(), String> {
+    require_simulate_success(sim).map_err(|e| {
+        let err = sim.get("error").unwrap_or(&Value::Null);
+        let reason = err
+            .get("reason")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str())
+            .unwrap_or("");
+        if reason.eq_ignore_ascii_case("InsufficientFunds")
+            || reason.to_ascii_lowercase().contains("insufficient funds")
+        {
+            "Insufficient funds for the amount plus the network fee. Nothing was sent.".to_string()
+        } else {
+            e.to_string()
+        }
+    })
 }
 
 fn track_confirmations(rpc: &dyn NodeRpc, txid: &str) -> Result<String, String> {
@@ -593,7 +623,7 @@ pub fn prepare_send(
     drop(kp);
     let hex_tx = hex::encode(signed.to_canonical_bytes());
     let sim = rpc.call("bbc_simulate", serde_json::json!({ "tx": hex_tx }))?;
-    require_simulate_success(&sim).map_err(|e| e.to_string())?;
+    check_simulation(&sim)?;
     let gas_used = sim
         .get("gas_used")
         .and_then(Value::as_u64)
@@ -1068,6 +1098,34 @@ mod tests {
         let txid = broadcast_prepared(&ok, &p).unwrap();
         assert_eq!(txid, "abcd");
         assert_eq!(*ok.sent.lock().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn receive_reads_the_nodes_balance_fields() {
+        struct Balance(Value);
+        impl NodeRpc for Balance {
+            fn call(&self, _method: &str, _params: Value) -> Result<Value, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let dir = scratch();
+        let (addr, _) = create_wallet_with_kdf(&dir, "correct-horse-battery", test_kdf()).unwrap();
+        for v in [
+            serde_json::json!({
+                "base_units": "3000000000000000000",
+                "spendable_base_units": "2000000000000000000"
+            }),
+            serde_json::json!({
+                "balance": "3000000000000000000",
+                "spendable": "2000000000000000000"
+            }),
+        ] {
+            let shown = receive(Some(&Balance(v)), &dir, Some(&addr)).unwrap();
+            assert!(shown.contains("balance: 3 BBC"), "{shown}");
+            assert!(shown.contains("spendable: 2 BBC"), "{shown}");
+        }
+        let shown = receive(Some(&Balance(serde_json::json!({}))), &dir, Some(&addr)).unwrap();
+        assert!(shown.contains("balance: unavailable"), "{shown}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

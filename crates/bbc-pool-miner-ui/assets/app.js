@@ -696,7 +696,7 @@
 
   $('w-node-save').addEventListener('click', async () => {
     try {
-      const r = await api('/api/wallet/node', { node: $('w-node').value.trim() === 'http://127.0.0.1:8645/rpc' ? '' : $('w-node').value.trim() });
+      const r = await api('/api/wallet/node', { node: $('w-node').value.trim() === 'https://rpc.blazarforce.net/rpc' ? '' : $('w-node').value.trim() });
       $('w-node').value = r.node;
       $('w-node-msg').textContent = 'Saved.';
     } catch (e) { $('w-node-msg').textContent = e.message; }

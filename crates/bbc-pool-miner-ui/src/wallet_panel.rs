@@ -30,7 +30,7 @@ pub struct WalletNet {
     /// Explorer base URL for balance and history.
     #[serde(default = "default_explorer")]
     pub explorer: String,
-    /// Node RPC used to simulate and broadcast sends. Empty: try the local node.
+    /// Node RPC used to simulate and broadcast sends. Empty: use the public node.
     #[serde(default)]
     pub node: String,
 }
@@ -132,8 +132,8 @@ impl WalletState {
         let node = lk(&self.net).node.clone();
         if node.is_empty() {
             Ok((
-                SendRpc::parse(chain::DEFAULT_LOCAL_RPC)?,
-                chain::DEFAULT_LOCAL_RPC.to_string(),
+                SendRpc::parse(chain::DEFAULT_PUBLIC_RPC)?,
+                chain::DEFAULT_PUBLIC_RPC.to_string(),
             ))
         } else {
             Ok((SendRpc::parse(&node)?, node))
@@ -150,7 +150,7 @@ impl WalletState {
             "wallets": list,
             "current": current,
             "explorer": net.explorer,
-            "node": if net.node.is_empty() { chain::DEFAULT_LOCAL_RPC.to_string() } else { net.node.clone() },
+            "node": if net.node.is_empty() { chain::DEFAULT_PUBLIC_RPC.to_string() } else { net.node.clone() },
             "node_is_default": net.node.is_empty(),
             "backup_pending": backup,
             "refresh_secs": chain::REFRESH_SECS,
@@ -209,7 +209,7 @@ impl WalletState {
         Ok(self.status())
     }
 
-    /// Change the node used for sends. Empty restores the local node default.
+    /// Change the node used for sends. Empty restores the public node default.
     pub fn set_node(&self, node: &str) -> Result<Value, String> {
         let node = node.trim();
         if !node.is_empty() {
@@ -385,9 +385,13 @@ impl WalletState {
         let (rpc, label) = self.send_rpc()?;
         let prepared = wallet::prepare_send(&rpc, &self.data, Some(&addr), to, amount, password)
             .map_err(|e| {
-                if e.contains("cannot reach") || e.contains("transport") || e.contains("connect") {
+                if !e.contains("HTTP 429")
+                    && (e.contains("cannot reach")
+                        || e.contains("transport")
+                        || e.contains("connect")
+                        || e.contains("cannot resolve")) {
                     format!(
-                        "cannot reach the node RPC at {label} ({e}). Sending needs a node that accepts transactions: run a local node, or set a node RPC below."
+                        "cannot reach the node RPC at {label} ({e}). Try again, or set another node under Node for sending, such as your local node at http://127.0.0.1:8645/rpc."
                     )
                 } else {
                     e
@@ -547,4 +551,35 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
 #[allow(dead_code)]
 fn _unused(_: &Path, _: fn(&str) -> Result<u128, String>) {
     let _ = parse_bbc;
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+
+    #[test]
+    fn wallet_defaults_to_public_node_and_persists_overrides() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbc-wallet-node-{}-{}",
+            std::process::id(),
+            crate::server::new_nonce().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = WalletState::new(dir.clone());
+        assert_eq!(w.status()["node"], "https://rpc.blazarforce.net/rpc");
+        assert_eq!(w.status()["node_is_default"], true);
+        for custom in ["http://127.0.0.1:8645/rpc", "https://node.example.com/rpc"] {
+            w.set_node(custom).unwrap();
+            let again = WalletState::new(dir.clone());
+            assert_eq!(again.status()["node"], custom);
+            assert_eq!(again.status()["node_is_default"], false);
+            assert_eq!(again.send_rpc().unwrap().1, custom);
+        }
+        assert!(w.set_node("http://node.example.com/rpc").is_err());
+        w.set_node("").unwrap();
+        let again = WalletState::new(dir.clone());
+        assert_eq!(again.status()["node"], "https://rpc.blazarforce.net/rpc");
+        assert_eq!(again.status()["explorer"], chain::DEFAULT_EXPLORER);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
