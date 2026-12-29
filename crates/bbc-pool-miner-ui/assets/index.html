@@ -108,6 +108,100 @@
     </div>
   </section>
 
+  <section class="card" id="walletcard">
+    <div class="wallet-head">
+      <h2>Wallet</h2>
+      <select id="w-select" class="w-select hidden" aria-label="Wallet"></select>
+    </div>
+
+    <div id="w-backup" class="hidden">
+      <h3>Back up your key file</h3>
+      <p class="hint">Your wallet was created on this PC and saved as an encrypted key file. There is no recovery phrase: <b>the key file and its password are the only backup</b>. If either is lost, the BBC in this wallet cannot be recovered. This download is offered only now.</p>
+      <div class="label">Address</div>
+      <code id="w-backup-addr" class="block"></code>
+      <div class="label">Key file on this PC</div>
+      <code id="w-backup-file" class="block"></code>
+      <div class="row"><button class="btn" id="w-download">Download key file</button></div>
+      <label class="check"><input type="checkbox" id="w-saved"> I saved it: I have a copy of the key file somewhere safe and I know the password.</label>
+      <button class="btn primary" id="w-saved-btn" disabled>Continue</button>
+    </div>
+
+    <div id="w-setup">
+      <div class="grid two">
+        <div class="setup-block">
+          <h3>Create a new wallet</h3>
+          <p class="hint">Your key is made on this PC and saved in an encrypted file (the same BBCKEYS1 keystore the solo miner and <span class="mono">wallet create</span> use). It is never shown or sent anywhere. The password cannot be recovered.</p>
+          <input id="w-pw1" type="password" placeholder="Password (12+ characters, or a short phrase)" autocomplete="new-password">
+          <input id="w-pw2" type="password" placeholder="Repeat password" autocomplete="new-password">
+          <label class="check"><input type="checkbox" id="w-acksaved"> I will save a copy of the encrypted key file. The password cannot be recovered.</label>
+          <button class="btn primary" id="w-create">Create wallet</button>
+        </div>
+        <div class="setup-block">
+          <h3>Import an existing keystore</h3>
+          <p class="hint">Choose a <span class="mono">.keystore</span> file from the solo miner, the pool miner wallet, or a backup, and enter its password.</p>
+          <input id="w-import-file" type="file" accept=".keystore,application/octet-stream">
+          <input id="w-import-pw" type="password" placeholder="Keystore password" autocomplete="current-password">
+          <button class="btn" id="w-import">Import keystore</button>
+        </div>
+      </div>
+      <div id="w-setup-err" class="err"></div>
+    </div>
+
+    <div id="w-view" class="hidden">
+      <div class="wallet-cols">
+        <div class="wallet-receive">
+          <div class="label">Receive</div>
+          <div class="addr-row"><code id="w-addr"></code><button class="btn small" id="w-copy">Copy</button></div>
+          <div class="row"><button class="btn small" id="w-payout">Use as payout address</button><span id="w-payout-msg" class="hint"></span></div>
+          <div id="w-qr" class="qr" aria-label="Receive address QR code"></div>
+        </div>
+        <div class="wallet-balance">
+          <div class="balances">
+            <div><div class="label">Balance</div><div class="val2" id="w-bal">–</div></div>
+            <div><div class="label">Spendable</div><div class="val2 ok" id="w-spend">–</div></div>
+            <div><div class="label">Immature / locked</div><div class="val2 warn" id="w-locked">–</div></div>
+          </div>
+          <div class="hint" id="w-source">Live from the public explorer. Refreshes every 20 s.</div>
+          <div class="label sp">Send</div>
+          <input id="w-to" type="text" placeholder="Recipient bbc1… address" spellcheck="false" autocomplete="off">
+          <input id="w-amount" type="text" placeholder="Amount in BBC" spellcheck="false" autocomplete="off" inputmode="decimal">
+          <input id="w-send-pw" type="password" placeholder="Wallet password" autocomplete="current-password">
+          <button class="btn primary" id="w-review">Review send</button>
+          <div id="w-send-err" class="err"></div>
+
+          <div id="w-confirm" class="confirm hidden">
+            <h3>Confirm send</h3>
+            <div class="kv"><span>From</span><code id="w-c-from"></code></div>
+            <div class="kv"><span>To</span><code id="w-c-to"></code></div>
+            <div class="kv"><span>Amount</span><b id="w-c-amount"></b></div>
+            <div class="kv"><span>Fee (maximum)</span><b id="w-c-fee"></b></div>
+            <div class="kv"><span>Total (maximum)</span><b id="w-c-total"></b></div>
+            <div class="hint" id="w-c-sim"></div>
+            <div class="row"><button class="btn primary" id="w-send">Confirm and send</button><button class="btn" id="w-cancel">Cancel</button></div>
+          </div>
+          <div id="w-sent" class="confirm hidden">
+            <h3>Sent</h3>
+            <div class="kv"><span>Transaction</span><code id="w-s-txid"></code></div>
+            <div class="kv"><span>Status</span><b id="w-s-state" class="warn">Pending</b></div>
+            <div class="row"><a id="w-s-link" class="btn small" target="_blank" rel="noopener noreferrer">View on explorer</a></div>
+          </div>
+
+          <details class="nodebox">
+            <summary>Node for sending</summary>
+            <div class="hint">Sends are simulated and broadcast through a node RPC. By default this is a local node at <span class="mono">http://127.0.0.1:8645/rpc</span>. Balance and activity always come from the public explorer.</div>
+            <div class="row"><input id="w-node" type="text" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:8645/rpc"><button class="btn small" id="w-node-save">Save</button></div>
+            <div id="w-node-msg" class="hint"></div>
+          </details>
+        </div>
+      </div>
+      <div class="label sp">Recent activity</div>
+      <div id="w-activity" class="activity"><div class="hint">No activity yet.</div></div>
+    </div>
+    <div id="w-err" class="err"></div>
+  </section>
+
+  <div id="w-toast" class="toast hidden" role="status"></div>
+
   <section class="card">
     <h2>Log</h2>
     <div id="log" class="log" aria-live="polite"></div>

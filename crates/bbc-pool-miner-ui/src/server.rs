@@ -117,6 +117,10 @@ pub fn check_request(
     if !origin_ok(h, port) {
         return Err(StatusCode::FORBIDDEN);
     }
+    // Wallet endpoints also refuse requests that carry no Origin at all.
+    if path.starts_with("/api/wallet/") && !h.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if let Some(site) = h.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && site != "same-origin"
         && site != "none"
@@ -194,6 +198,7 @@ struct AppInner {
     run: Mutex<Run>,
     seq: Mutex<u64>,
     gpus: Mutex<Option<bbc_pool_miner::GpuInventory>>,
+    wallet: crate::wallet_panel::WalletState,
 }
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -211,7 +216,7 @@ impl App {
             inner: Arc::new(AppInner {
                 token,
                 port,
-                data,
+                data: data.clone(),
                 launch_nonce: Mutex::new(LaunchNonce {
                     value: nonce,
                     expires: Instant::now() + Duration::from_secs(60),
@@ -226,6 +231,7 @@ impl App {
                 }),
                 seq: Mutex::new(0),
                 gpus: Mutex::new(Some(gpus)),
+                wallet: crate::wallet_panel::WalletState::new(data),
             }),
         }
     }
@@ -487,6 +493,9 @@ impl App {
     }
 
     fn handle_post(&self, path: &str, body: &[u8]) -> Response {
+        if path.starts_with("/api/wallet/") {
+            return self.wallet_post(path, body);
+        }
         match path {
             "/api/session" => self.session(body),
             "/api/settings" => self.patch_settings(body),
@@ -509,6 +518,49 @@ impl App {
                 Err(e) => json_status(StatusCode::BAD_REQUEST, json!({"error": e})),
             },
             _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    }
+
+    fn wallet_post(&self, path: &str, body: &[u8]) -> Response {
+        let v: Value = if body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return json_status(StatusCode::BAD_REQUEST, json!({"error": "bad json"}));
+                }
+            }
+        };
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let opt = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let w = &self.inner.wallet;
+        let r: Result<Value, String> = match path {
+            "/api/wallet/status" => Ok(w.status()),
+            "/api/wallet/create" => w.create(
+                &s("password"),
+                &s("confirm"),
+                v.get("saved_ack").and_then(Value::as_bool).unwrap_or(false),
+            ),
+            "/api/wallet/backup-saved" => Ok(w.backup_saved(&s("address"))),
+            "/api/wallet/import" => w.import(&s("keystore_b64"), &s("password")),
+            "/api/wallet/select" => w.select(&s("address")),
+            "/api/wallet/node" => w.set_node(&s("node")),
+            "/api/wallet/refresh" => w.refresh(opt("address").as_deref()),
+            "/api/wallet/send/prepare" => w.prepare(
+                opt("from").as_deref(),
+                &s("to"),
+                &s("amount"),
+                &s("password"),
+            ),
+            "/api/wallet/send/confirm" => w.confirm(&s("id")),
+            "/api/wallet/send/cancel" => Ok(w.cancel(&s("id"))),
+            "/api/wallet/tx" => w.tx_status(&s("txid")),
+            _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        };
+        match r {
+            Ok(v) => json_ok(v),
+            Err(e) => json_status(StatusCode::BAD_REQUEST, json!({ "error": e })),
         }
     }
 
@@ -1108,6 +1160,68 @@ mod tests {
         assert_eq!(crate::theme::load(&dir), crate::theme::Theme::Gold);
         assert!(APP_CSS.contains(":root[data-theme=\"classic\"]"));
         assert!(APP_CSS.contains(":root[data-theme=\"gold\"]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        for data in [&b""[..], b"f", b"fo", b"foo", b"foob", b"BBCKEYS1\x00\xff"] {
+            let enc = crate::wallet_panel::b64_encode(data);
+            assert_eq!(crate::wallet_panel::b64_decode(&enc).unwrap(), data);
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_endpoints_require_token_and_origin() {
+        let dir = std::env::temp_dir().join(format!("bbc-ui-wallet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(9, "tok".into(), "nonce".into(), dir.clone());
+        let router = test_router(app);
+        let call = |origin: Option<&'static str>, token: Option<&'static str>| {
+            let mut b = Request::builder()
+                .method("POST")
+                .uri("/api/wallet/status")
+                .header("host", "127.0.0.1:9")
+                .header("content-type", "application/json");
+            if let Some(o) = origin {
+                b = b.header("origin", o);
+            }
+            if let Some(t) = token {
+                b = b.header("x-bbc-token", t);
+            }
+            b.body(Body::from("{}")).unwrap()
+        };
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://127.0.0.1:9"), Some("tok")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = router
+            .clone()
+            .oneshot(call(None, Some("tok")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://evil.example"), Some("tok")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://127.0.0.1:9"), None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://127.0.0.1:9"), Some("wrong")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

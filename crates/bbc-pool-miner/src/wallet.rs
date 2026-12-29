@@ -288,6 +288,340 @@ fn track_confirmations(rpc: &dyn NodeRpc, txid: &str) -> Result<String, String> 
     ))
 }
 
+/// Longest accepted password, in bytes (same as the solo miner).
+pub const MAX_PASSWORD_BYTES: usize = 256;
+
+/// Common / trivial passwords refused by the solo miner's wallet maker.
+const DENY_LIST: &[&str] = &[
+    "password",
+    "passwordpassword",
+    "password123",
+    "password1234",
+    "passw0rd",
+    "qwerty",
+    "qwertyuiop",
+    "qwerty123",
+    "asdfghjkl",
+    "zxcvbnm",
+    "123456",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "0123456789",
+    "abcdefghijkl",
+    "letmein",
+    "iloveyou",
+    "admin",
+    "welcome",
+    "monkey",
+    "dragon",
+    "master",
+    "login",
+    "abc123",
+    "111111",
+    "000000",
+    "123123",
+    "qwertyuiopasdf",
+];
+
+fn is_sequential(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.len() < 10 {
+        return false;
+    }
+    let inc = b.windows(2).all(|w| w[1] == w[0].wrapping_add(1));
+    let dec = b.windows(2).all(|w| w[1] == w[0].wrapping_sub(1));
+    inc || dec
+}
+
+fn is_trivial(p: &str) -> bool {
+    if p.is_empty() {
+        return true;
+    }
+    let mut it = p.chars();
+    if let Some(c) = it.next()
+        && it.all(|x| x == c)
+    {
+        return true;
+    }
+    if is_sequential(p) {
+        return true;
+    }
+    let uniq = p.chars().collect::<std::collections::HashSet<_>>().len();
+    if uniq < 4 {
+        return true;
+    }
+    let lower = p.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    DENY_LIST
+        .iter()
+        .any(|d| lower == *d || compact == *d || compact.contains(d) && d.len() >= 8)
+}
+
+/// Password policy for a new wallet, matching the solo miner's wallet maker:
+/// at least 12 characters, at most 256 bytes, not all-same / sequential / deny-listed.
+pub fn check_new_password(p: &str) -> Result<(), String> {
+    check_password(p)?;
+    if is_trivial(p) {
+        return Err(
+            "that password is too easy to guess (common word, repeated or sequential characters)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Every keystore in the wallets folder whose name is a mainnet address.
+pub fn list_wallets(data: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(wallet_dir(data)) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".keystore")
+                && let Ok(addr) = validate_payout_address(stem)
+                && addr == stem
+            {
+                out.push(addr);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Create a wallet the way the solo miner does: check the password policy, generate the
+/// ML-DSA-65 key, encrypt the seed (Argon2id + XChaCha20-Poly1305, BBCKEYS1), write a
+/// temporary file, read it back and decrypt it to prove it works, then rename it into
+/// place. Never overwrites. Returns the address and the key file path only.
+pub fn create_wallet_checked(data: &Path, password: &str) -> Result<(String, PathBuf), String> {
+    create_wallet_checked_with_kdf(data, password, KdfParams::DEFAULT)
+}
+
+/// Create with a chosen KDF cost (tests use a cheap one).
+pub fn create_wallet_checked_with_kdf(
+    data: &Path,
+    password: &str,
+    kdf: KdfParams,
+) -> Result<(String, PathBuf), String> {
+    check_new_password(password)?;
+    let dir = wallet_dir(data);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let kp = MlDsa65Keypair::generate().map_err(|_| "the system random generator failed")?;
+    let addr = sign::address(&kp);
+    let address = encode_mainnet(&addr);
+    let blob =
+        encrypt_seed(&kp.secret_seed(), password.as_bytes(), kdf).map_err(|e| e.to_string())?;
+    let file = keystore_path(data, &address);
+    let tmp = dir.join(format!("{address}.keystore.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    write_secret_file(&tmp, &blob)?;
+    let check = std::fs::read(&tmp)
+        .ok()
+        .and_then(|b| decrypt_seed(&b, password.as_bytes()).ok())
+        .map(|seed| sign::address(&MlDsa65Keypair::from_seed(seed.expose())));
+    if check != Some(addr) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("the key file failed its read-back check; nothing was saved".into());
+    }
+    if file.exists() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("a wallet with that address already exists".into());
+    }
+    std::fs::rename(&tmp, &file).map_err(|e| format!("could not save the key file: {e}"))?;
+    Ok((address, file))
+}
+
+/// Import an existing BBCKEYS1 keystore (for example a solo miner or CLI wallet file,
+/// or a backup). The password must open it. The file is stored byte for byte as
+/// wallets/address.keystore, so it stays importable by the Blazar Wallet extension.
+/// Never overwrites an existing wallet.
+pub fn import_keystore(data: &Path, blob: &[u8], password: &str) -> Result<String, String> {
+    if blob.len() != bbc_crypto::keystore::KEYSTORE_LEN || !blob.starts_with(b"BBCKEYS1") {
+        return Err("that file is not a BBC keystore (BBCKEYS1)".into());
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err("wrong password (or the key file is damaged)".into());
+    }
+    let seed = decrypt_seed(blob, password.as_bytes())
+        .map_err(|_| "wrong password (or the key file is damaged)".to_string())?;
+    let kp = MlDsa65Keypair::from_seed(seed.expose());
+    let address = encode_mainnet(&sign::address(&kp));
+    drop(kp);
+    let dir = wallet_dir(data);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let file = keystore_path(data, &address);
+    if file.exists() {
+        return Err(format!("a wallet for {address} is already here"));
+    }
+    let tmp = dir.join(format!("{address}.keystore.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    write_secret_file(&tmp, blob)?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("could not save the key file: {e}"))?;
+    Ok(address)
+}
+
+/// A transfer that was signed and simulated, waiting for the user's confirmation.
+pub struct PreparedSend {
+    /// Sender address.
+    pub from: String,
+    /// Recipient address (canonical).
+    pub to: String,
+    /// Amount in base units.
+    pub amount: u128,
+    /// Maximum fee in base units (gas limit times max fee per gas).
+    pub fee_cap: u128,
+    /// Gas used as reported by bbc_simulate.
+    pub gas_used: u64,
+    /// Sender nonce.
+    pub nonce: u64,
+    /// Chain height when prepared.
+    pub height: u64,
+    hex_tx: String,
+}
+
+impl std::fmt::Debug for PreparedSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSend")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("amount", &self.amount)
+            .field("fee_cap", &self.fee_cap)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Validate, check the chain, decrypt the key, build and ML-DSA sign a transfer, then
+/// run bbc_simulate. Nothing is broadcast. Same checks and gas limits as send.
+pub fn prepare_send(
+    rpc: &dyn NodeRpc,
+    data: &Path,
+    from: Option<&str>,
+    to: &str,
+    amount: &str,
+    password: &str,
+) -> Result<PreparedSend, String> {
+    let to_canon = validate_payout_address(to)
+        .map_err(|_| "the recipient is not a valid bbc1 address".to_string())?;
+    let units = parse_bbc(amount.trim())?;
+    if units == 0 {
+        return Err("amount must be greater than zero".into());
+    }
+    let info = rpc.call("bbc_chainInfo", serde_json::json!({}))?;
+    let chain_id = info
+        .get("chain_id")
+        .and_then(Value::as_u64)
+        .ok_or("chainInfo.chain_id")?;
+    if chain_id != u64::from(MAINNET_CHAIN_ID) {
+        return Err(format!(
+            "node chain_id {chain_id:#x} is not beta mainnet {MAINNET_CHAIN_ID:#x}"
+        ));
+    }
+    let genesis_hex = info
+        .get("genesis_id")
+        .and_then(Value::as_str)
+        .ok_or("chainInfo.genesis_id")?;
+    if genesis_hex != MAINNET_GENESIS_ID {
+        return Err("node genesis_id does not match pinned mainnet genesis".into());
+    }
+    let height = info
+        .get("best_height")
+        .and_then(Value::as_u64)
+        .ok_or("chainInfo.best_height")?;
+    let genesis = parse_genesis(genesis_hex)?;
+
+    let path = find_keystore(data, from)?;
+    let kp = load_key(&path, password)?;
+    let sender = sign::address(&kp);
+    let sender_b32 = encode_mainnet(&sender);
+    if sender_b32 == to_canon {
+        return Err("the recipient is this wallet's own address".into());
+    }
+    let acct = rpc.call(
+        "bbc_getAccount",
+        serde_json::json!({ "address": sender_b32 }),
+    )?;
+    let nonce = acct
+        .get("next_nonce")
+        .and_then(Value::as_u64)
+        .ok_or("account.next_nonce")?;
+    let include_pk = acct.get("key_scheme").map(Value::is_null).unwrap_or(true);
+    let spendable = acct
+        .get("spendable")
+        .or_else(|| acct.get("balance"))
+        .and_then(Value::as_str)
+        .unwrap_or("0")
+        .parse::<u128>()
+        .unwrap_or(0);
+
+    let gas_limit = if include_pk { 177_848 } else { 106_552 };
+    let est = rpc.call(
+        "bbc_estimateFee",
+        serde_json::json!({ "gas_limit": gas_limit }),
+    )?;
+    let max_fee = parse_u128_field(&est, "max_fee_per_gas")?;
+    let tip = parse_u128_field(&est, "tip_normal")?;
+    let fee_cap = max_fee.saturating_mul(u128::from(gas_limit));
+    if spendable < units.saturating_add(fee_cap) {
+        return Err(format!(
+            "insufficient spendable balance: {} BBC spendable, {} BBC plus up to {} BBC fee needed",
+            fmt_bbc(spendable),
+            fmt_bbc(units),
+            fmt_bbc(fee_cap)
+        ));
+    }
+
+    let to_addr = decode_mainnet(&to_canon).map_err(|e| e.to_string())?;
+    let body = transfer(
+        MAINNET_CHAIN_ID,
+        sender,
+        nonce,
+        height.saturating_add(VALID_FOR_BLOCKS),
+        to_addr,
+        Amount(units),
+        FeeParams {
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: tip,
+            gas_limit,
+        },
+    );
+    let signed = sign::sign(&kp, body, &genesis, include_pk).map_err(|e| e.to_string())?;
+    drop(kp);
+    let hex_tx = hex::encode(signed.to_canonical_bytes());
+    let sim = rpc.call("bbc_simulate", serde_json::json!({ "tx": hex_tx }))?;
+    require_simulate_success(&sim).map_err(|e| e.to_string())?;
+    let gas_used = sim
+        .get("gas_used")
+        .and_then(Value::as_u64)
+        .unwrap_or(gas_limit);
+    Ok(PreparedSend {
+        from: sender_b32,
+        to: to_canon,
+        amount: units,
+        fee_cap,
+        gas_used,
+        nonce,
+        height,
+        hex_tx,
+    })
+}
+
+/// Broadcast a prepared transfer with bbc_sendRawTransaction. Returns the txid.
+pub fn broadcast_prepared(rpc: &dyn NodeRpc, prepared: &PreparedSend) -> Result<String, String> {
+    let sent = rpc.call(
+        "bbc_sendRawTransaction",
+        serde_json::json!({ "tx": prepared.hex_tx }),
+    )?;
+    sent.get("txid")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "sendRawTransaction.txid".into())
+}
+
 /// Read a password with no echo, or from stdin when `from_stdin`.
 pub fn read_password(from_stdin: bool) -> Result<Zeroizing<String>, String> {
     let stdin = std::io::stdin();
@@ -591,6 +925,149 @@ mod tests {
     fn mining_does_not_need_a_wallet() {
         let dir = scratch();
         assert!(find_keystore(&dir, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keystore_round_trip_create_import_and_password_policy() {
+        let dir = scratch();
+        let password = "correct-horse-battery";
+        // Solo miner password policy.
+        assert!(check_new_password("short").is_err());
+        assert!(check_new_password("aaaaaaaaaaaa").is_err());
+        assert!(check_new_password("passwordpassword").is_err());
+        assert!(check_new_password(password).is_ok());
+        assert!(create_wallet_checked_with_kdf(&dir, "aaaaaaaaaaaa", test_kdf()).is_err());
+
+        let (addr, path) = create_wallet_checked_with_kdf(&dir, password, test_kdf()).unwrap();
+        assert!(addr.starts_with("bbc1"));
+        let blob = std::fs::read(&path).unwrap();
+        assert!(blob.starts_with(b"BBCKEYS1"));
+        assert_eq!(blob.len(), bbc_crypto::keystore::KEYSTORE_LEN);
+        // Round trip: the right password opens it to the key of that address.
+        let kp = load_key(&path, password).unwrap();
+        assert_eq!(encode_mainnet(&sign::address(&kp)), addr);
+        assert!(load_key(&path, "wrong password here").is_err());
+        assert_eq!(list_wallets(&dir), vec![addr.clone()]);
+        // No temp file left behind.
+        assert_eq!(std::fs::read_dir(wallet_dir(&dir)).unwrap().count(), 1);
+
+        // Import the same encrypted file into another data dir: byte-identical copy.
+        let other = scratch();
+        assert!(import_keystore(&other, &blob, "wrong password here").is_err());
+        assert!(import_keystore(&other, b"not a keystore", password).is_err());
+        let imported = import_keystore(&other, &blob, password).unwrap();
+        assert_eq!(imported, addr);
+        assert_eq!(std::fs::read(keystore_path(&other, &addr)).unwrap(), blob);
+        assert!(
+            import_keystore(&other, &blob, password).is_err(),
+            "no overwrite"
+        );
+        let kp2 = load_key(&keystore_path(&other, &addr), password).unwrap();
+        assert_eq!(encode_mainnet(&sign::address(&kp2)), addr);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    struct SendFake {
+        spendable: &'static str,
+        simulate_ok: bool,
+        sent: Mutex<u32>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl NodeRpc for SendFake {
+        fn call(&self, method: &str, _params: Value) -> Result<Value, String> {
+            self.calls.lock().unwrap().push(method.to_string());
+            match method {
+                "bbc_chainInfo" => Ok(serde_json::json!({
+                    "chain_id": u64::from(MAINNET_CHAIN_ID),
+                    "genesis_id": MAINNET_GENESIS_ID,
+                    "best_height": 1000
+                })),
+                "bbc_getAccount" => Ok(serde_json::json!({
+                    "next_nonce": 3,
+                    "key_scheme": "ml-dsa-65",
+                    "spendable": self.spendable,
+                    "balance": self.spendable
+                })),
+                "bbc_estimateFee" => Ok(serde_json::json!({
+                    "max_fee_per_gas": "10",
+                    "tip_normal": "1"
+                })),
+                "bbc_simulate" => Ok(if self.simulate_ok {
+                    serde_json::json!({ "ok": true, "status": "success", "gas_used": 106552 })
+                } else {
+                    serde_json::json!({ "ok": false, "status": "failed", "error": "nonce too low" })
+                }),
+                "bbc_sendRawTransaction" => {
+                    *self.sent.lock().unwrap() += 1;
+                    Ok(serde_json::json!({ "txid": "abcd" }))
+                }
+                other => Err(format!("unexpected {other}")),
+            }
+        }
+    }
+
+    fn send_fake(spendable: &'static str, simulate_ok: bool) -> SendFake {
+        SendFake {
+            spendable,
+            simulate_ok,
+            sent: Mutex::new(0),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn send_flow_validation_and_prepare_then_broadcast() {
+        let dir = scratch();
+        let password = "correct-horse-battery";
+        let (addr, _) = create_wallet_checked_with_kdf(&dir, password, test_kdf()).unwrap();
+        let to = encode_mainnet(&Address([0x33; 32]));
+
+        // Bad recipient address: rejected before any RPC call.
+        let fake = send_fake("10000000000000000000", true);
+        let err =
+            prepare_send(&fake, &dir, Some(&addr), "bbc1notanaddress", "1", password).unwrap_err();
+        assert!(err.contains("not a valid bbc1"), "{err}");
+        assert!(fake.calls.lock().unwrap().is_empty());
+
+        // Bad amount.
+        assert!(prepare_send(&fake, &dir, Some(&addr), &to, "abc", password).is_err());
+        assert!(prepare_send(&fake, &dir, Some(&addr), &to, "0", password).is_err());
+
+        // Wrong password.
+        let err =
+            prepare_send(&fake, &dir, Some(&addr), &to, "1", "wrong password here").unwrap_err();
+        assert!(err.contains("wrong password"), "{err}");
+
+        // Insufficient balance.
+        let poor = send_fake("1000", true);
+        let err = prepare_send(&poor, &dir, Some(&addr), &to, "1", password).unwrap_err();
+        assert!(err.contains("insufficient"), "{err}");
+        assert_eq!(*poor.sent.lock().unwrap(), 0);
+
+        // Simulate failure.
+        let bad_sim = send_fake("10000000000000000000", false);
+        let err = prepare_send(&bad_sim, &dir, Some(&addr), &to, "1", password).unwrap_err();
+        assert!(err.contains("simulate failed"), "{err}");
+        assert_eq!(*bad_sim.sent.lock().unwrap(), 0);
+
+        // Success: prepare signs and simulates but does not broadcast.
+        let ok = send_fake("10000000000000000000", true);
+        let p = prepare_send(&ok, &dir, Some(&addr), &to, "1.5", password).unwrap();
+        assert_eq!(p.from, addr);
+        assert_eq!(p.to, to);
+        assert_eq!(p.amount, parse_bbc("1.5").unwrap());
+        assert_eq!(p.fee_cap, 10 * 106_552);
+        assert_eq!(p.nonce, 3);
+        let calls = ok.calls.lock().unwrap().clone();
+        assert!(calls.contains(&"bbc_simulate".to_string()));
+        assert!(!calls.contains(&"bbc_sendRawTransaction".to_string()));
+        assert!(!format!("{p:?}").contains(password));
+        let txid = broadcast_prepared(&ok, &p).unwrap();
+        assert_eq!(txid, "abcd");
+        assert_eq!(*ok.sent.lock().unwrap(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

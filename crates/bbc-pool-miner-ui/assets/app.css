@@ -135,3 +135,39 @@ footer{color:var(--muted);text-align:center;font-size:12px;padding:18px 20px 30p
 .theme-switch [data-theme-choice=gold] .theme-swatch{background:linear-gradient(135deg,#ffe39a,#d4a537)}
 .theme-switch [data-theme-choice=classic] .theme-swatch{background:linear-gradient(135deg,#7c5cff,#19d3ff)}
 .theme-error{color:var(--bad);font-size:12px}
+
+/* Built-in wallet. Colors come from the theme variables, so Gold and Classic both apply. */
+.wallet-head{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.wallet-head h2{margin-bottom:0}
+.w-select{width:auto;max-width:60%;margin:0;font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+.wallet-cols{display:grid;grid-template-columns:minmax(220px,300px) 1fr;gap:22px;margin-top:12px}
+.wallet-receive code{display:block}
+code.block{display:block;margin:4px 0 12px}
+.qr{margin-top:14px;width:220px;max-width:100%;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px}
+.qr svg{display:block;width:100%;height:auto}
+.confirm{margin-top:14px;padding:14px 16px;border:1px solid var(--b);border-radius:12px;background:var(--panel)}
+.confirm h3{color:var(--heading)}
+.kv{display:grid;grid-template-columns:140px 1fr;gap:10px;align-items:center;margin:6px 0;font-size:14px}
+.kv span{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.8px}
+.kv code{flex:none}
+.nodebox{margin-top:16px;color:var(--muted);font-size:13px}
+.nodebox summary{cursor:pointer}
+.nodebox input{flex:1}
+.activity{margin-top:6px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.activity .act{display:grid;grid-template-columns:90px 1fr auto auto;gap:12px;align-items:center;padding:9px 12px;border-top:1px solid var(--line);font-size:13.5px}
+.activity .act:first-child{border-top:none}
+.activity .hint{padding:10px 12px;margin:0}
+.activity .dir{font-weight:600}
+.activity .dir.in,.activity .dir.mined{color:var(--ok)}
+.activity .dir.out{color:var(--b)}
+.activity .cp{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.activity a{color:var(--b);text-decoration:none}
+.activity a:hover{text-decoration:underline}
+.badge.pending{color:var(--warn);border-color:var(--warn)}
+.badge.confirmed{color:var(--ok);border-color:var(--ok)}
+input[type=file]{width:100%;margin:6px 0;color:var(--muted);font:inherit;font-size:13px}
+input[type=file]::file-selector-button{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin-right:10px;font:inherit;cursor:pointer}
+.toast{position:fixed;right:20px;bottom:20px;z-index:20;padding:12px 16px;border-radius:12px;border:1px solid var(--ok);background:var(--panel2);color:var(--text);box-shadow:0 8px 30px rgba(0,0,0,.35)}
+#w-backup{margin-top:10px;padding:14px 16px;border:1px solid var(--warn);border-radius:12px;background:var(--warn-bg)}
+#w-backup h3{color:var(--warn-text)}
+@media(max-width:760px){.wallet-cols{grid-template-columns:1fr}.activity .act{grid-template-columns:70px 1fr;}.kv{grid-template-columns:1fr}}

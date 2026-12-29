@@ -265,6 +265,7 @@ dependencies = [
  "bbc-pool-protocol",
  "getrandom 0.4.4",
  "http-body-util",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
