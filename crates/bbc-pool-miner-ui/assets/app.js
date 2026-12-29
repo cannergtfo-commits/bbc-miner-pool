@@ -57,12 +57,12 @@
     const step = c.width / 89;
     const y = (v) => c.height - 6 - (v / max) * (c.height - 14);
     const grad = g.createLinearGradient(0, 0, c.width, 0);
-    grad.addColorStop(0, '#7c5cff'); grad.addColorStop(1, '#19d3ff');
+    grad.addColorStop(0, '#a87b1e'); grad.addColorStop(0.5, '#d4a537'); grad.addColorStop(1, '#f5c542');
     g.beginPath();
     hist.forEach((v, i) => { const x = (90 - hist.length + i) * step; i ? g.lineTo(x, y(v)) : g.moveTo(x, y(v)); });
     g.strokeStyle = grad; g.lineWidth = 2.5; g.lineJoin = 'round'; g.stroke();
     g.lineTo(c.width, c.height); g.lineTo((90 - hist.length) * step, c.height); g.closePath();
-    g.fillStyle = 'rgba(124,92,255,.14)'; g.fill();
+    g.fillStyle = 'rgba(212,165,55,.16)'; g.fill();
   }
 
   function setBanner(text, bad) {
