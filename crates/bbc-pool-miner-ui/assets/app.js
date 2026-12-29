@@ -56,14 +56,59 @@
     const max = Math.max(...hist, 1) * 1.15;
     const step = c.width / 89;
     const y = (v) => c.height - 6 - (v / max) * (c.height - 14);
+    const css = getComputedStyle(document.documentElement);
+    const color = (name) => css.getPropertyValue(name).trim();
     const grad = g.createLinearGradient(0, 0, c.width, 0);
-    grad.addColorStop(0, '#a87b1e'); grad.addColorStop(0.5, '#d4a537'); grad.addColorStop(1, '#f5c542');
+    grad.addColorStop(0, color('--chart-0'));
+    if (color('--chart-mid-at') !== '0') grad.addColorStop(parseFloat(color('--chart-mid-at')), color('--chart-mid'));
+    grad.addColorStop(1, color('--chart-1'));
     g.beginPath();
     hist.forEach((v, i) => { const x = (90 - hist.length + i) * step; i ? g.lineTo(x, y(v)) : g.moveTo(x, y(v)); });
     g.strokeStyle = grad; g.lineWidth = 2.5; g.lineJoin = 'round'; g.stroke();
     g.lineTo(c.width, c.height); g.lineTo((90 - hist.length) * step, c.height); g.closePath();
-    g.fillStyle = 'rgba(212,165,55,.16)'; g.fill();
+    g.fillStyle = color('--chart-fill'); g.fill();
   }
+
+  // Visual theme only. The miner program saves the choice, because its port changes per launch.
+  let themeSaving = false;
+  function applyTheme(choice) {
+    const theme = choice === 'classic' ? 'classic' : 'gold';
+    if (document.documentElement.dataset.theme === theme && lastTheme === theme) return;
+    lastTheme = theme;
+    document.documentElement.dataset.theme = theme;
+    const icon = theme === 'classic' ? '/favicon-classic.svg' : '/favicon-gold.svg';
+    document.querySelector('link[rel="icon"]').setAttribute('href', icon);
+    $('brandicon').setAttribute('src', icon);
+    document.querySelectorAll('#themeswitch button').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.themeChoice === theme));
+    });
+    drawSpark();
+  }
+  let lastTheme = '';
+  function showThemeError(text) {
+    const e = $('themeerror');
+    e.textContent = text;
+    e.classList.toggle('hidden', !text);
+  }
+  document.querySelectorAll('#themeswitch button').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const choice = b.dataset.themeChoice;
+      const previous = document.documentElement.dataset.theme;
+      if (!token || themeSaving || choice === previous) return;
+      themeSaving = true;
+      showThemeError('');
+      applyTheme(choice);
+      try {
+        const r = await api('/api/theme', { theme: choice });
+        applyTheme(r.theme);
+      } catch (e) {
+        applyTheme(previous);
+        showThemeError('Could not save theme: ' + e.message);
+      } finally {
+        themeSaving = false;
+      }
+    });
+  });
 
   function setBanner(text, bad) {
     const b = $('banner');
@@ -397,6 +442,7 @@
       render(st);
     } catch (e) { setBanner('Lost contact with the BBC Pool Miner program: ' + e.message, true); }
   }
+  applyTheme(document.documentElement.dataset.theme);
   (async () => {
     if (!await redeem()) return;
     await tick();

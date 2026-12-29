@@ -24,6 +24,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
+const FAVICON_CLASSIC: &str = include_str!("../assets/favicon-classic.svg");
 
 const MAX_BODY: usize = 16 * 1024;
 /// After a session stays authorized this long, reconnect backoff resets to 1s.
@@ -189,6 +190,7 @@ struct AppInner {
     data: PathBuf,
     launch_nonce: Mutex<LaunchNonce>,
     settings: Mutex<Settings>,
+    theme: Mutex<crate::theme::Theme>,
     run: Mutex<Run>,
     seq: Mutex<u64>,
     gpus: Mutex<Option<bbc_pool_miner::GpuInventory>>,
@@ -204,6 +206,7 @@ impl App {
         let gpus = gpu_inventory();
         let settings =
             settings::load_with_opencl(&data.join("settings.json"), !gpus.opencl.is_empty());
+        let theme = crate::theme::load(&data);
         Self {
             inner: Arc::new(AppInner {
                 token,
@@ -215,6 +218,7 @@ impl App {
                     used: false,
                 }),
                 settings: Mutex::new(settings),
+                theme: Mutex::new(theme),
                 run: Mutex::new(Run {
                     control: None,
                     telemetry: None,
@@ -284,6 +288,7 @@ impl App {
         let address_ok = settings.address_ok();
         json!({
             "version": VERSION,
+            "theme": *lk(&self.inner.theme),
             "cpu_cores": Self::cpu_cores(),
             "settings": {
                 "pool": settings.pool,
@@ -461,10 +466,21 @@ impl App {
 
     fn handle_get(&self, path: &str) -> Response {
         match path {
-            "/" | "/index.html" => asset("text/html; charset=utf-8", INDEX_HTML),
+            "/" | "/index.html" => asset(
+                "text/html; charset=utf-8",
+                crate::theme::render_index(INDEX_HTML, *lk(&self.inner.theme)),
+            ),
             "/app.js" => asset("text/javascript; charset=utf-8", APP_JS),
             "/app.css" => asset("text/css; charset=utf-8", APP_CSS),
-            "/favicon.svg" => asset("image/svg+xml", FAVICON),
+            "/favicon.svg" => asset(
+                "image/svg+xml",
+                match *lk(&self.inner.theme) {
+                    crate::theme::Theme::Gold => FAVICON,
+                    crate::theme::Theme::Classic => FAVICON_CLASSIC,
+                },
+            ),
+            "/favicon-gold.svg" => asset("image/svg+xml", FAVICON),
+            "/favicon-classic.svg" => asset("image/svg+xml", FAVICON_CLASSIC),
             "/api/state" => json_ok(self.snapshot_json()),
             _ => (StatusCode::NOT_FOUND, "not found").into_response(),
         }
@@ -474,6 +490,7 @@ impl App {
         match path {
             "/api/session" => self.session(body),
             "/api/settings" => self.patch_settings(body),
+            "/api/theme" => self.set_theme(body),
             "/api/validate-address" => self.validate_address(body),
             "/api/mine/start" => match self.start_mining() {
                 Ok(()) => json_ok(self.snapshot_json()),
@@ -575,6 +592,22 @@ impl App {
         Ok(())
     }
 
+    /// Save the visual theme. Allowed while mining; does not touch mining settings.
+    fn set_theme(&self, body: &[u8]) -> Response {
+        let Ok(req) = serde_json::from_slice::<crate::theme::ThemeFile>(body) else {
+            return json_status(StatusCode::BAD_REQUEST, json!({"error": "unknown theme"}));
+        };
+        let mut theme = lk(&self.inner.theme);
+        if let Err(e) = crate::theme::save(&self.inner.data, req.theme) {
+            return json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": format!("could not save theme: {e}")}),
+            );
+        }
+        *theme = req.theme;
+        json_ok(json!({ "theme": req.theme }))
+    }
+
     fn validate_address(&self, body: &[u8]) -> Response {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -591,8 +624,8 @@ impl App {
     }
 }
 
-fn asset(ctype: &'static str, body: &'static str) -> Response {
-    let mut res = Response::new(Body::from(body));
+fn asset(ctype: &'static str, body: impl Into<Body>) -> Response {
+    let mut res = Response::new(body.into());
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -981,5 +1014,100 @@ mod tests {
         );
         assert_eq!(backoff_after_disconnect(grown, None), grown);
         assert_eq!(doubled_backoff(Duration::from_secs(16)), MAX_BACKOFF);
+    }
+    #[tokio::test]
+    async fn theme_defaults_to_gold_and_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("bbc-pool-ui-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mining = r#"{"worker":"rig1","gpu_usage":80,"cpu_usage":50}"#;
+        std::fs::write(dir.join("settings.json"), mining).unwrap();
+        let make = || {
+            test_router(App::new(
+                9,
+                "tokentokentoken".into(),
+                "ab".repeat(16),
+                dir.clone(),
+            ))
+        };
+        async fn call(
+            router: &axum::Router,
+            method: &str,
+            path: &str,
+            body: &str,
+            auth: bool,
+        ) -> (StatusCode, String) {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1:9")
+                .header("content-type", "application/json");
+            if auth {
+                b = b.header("x-bbc-token", "tokentokentoken");
+            }
+            let res = router
+                .clone()
+                .oneshot(b.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        let router = make();
+        assert_eq!(state_of(&router).await["theme"], "gold");
+        assert!(
+            call(&router, "GET", "/", "", false)
+                .await
+                .1
+                .contains("data-theme=\"gold\"")
+        );
+        assert_eq!(
+            call(&router, "GET", "/favicon.svg", "", false).await.1,
+            FAVICON
+        );
+        let classic = r#"{"theme":"classic"}"#;
+        assert_eq!(
+            call(&router, "POST", "/api/theme", classic, false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&router, "POST", "/api/theme", r#"{"theme":"other"}"#, true)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&router, "POST", "/api/theme", classic, true).await.0,
+            StatusCode::OK
+        );
+        drop(router);
+
+        let router = make();
+        assert_eq!(state_of(&router).await["theme"], "classic");
+        let (_, html) = call(&router, "GET", "/", "", false).await;
+        assert!(html.contains("<html lang=\"en\" data-theme=\"classic\">"));
+        assert!(html.contains("<img id=\"brandicon\" src=\"/favicon-classic.svg\""));
+        assert_eq!(
+            call(&router, "GET", "/favicon.svg", "", false).await.1,
+            FAVICON_CLASSIC
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json")).unwrap(),
+            mining
+        );
+        assert_eq!(
+            call(&router, "POST", "/api/theme", r#"{"theme":"gold"}"#, true)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(crate::theme::load(&dir), crate::theme::Theme::Gold);
+        std::fs::write(dir.join("theme.json"), "broken").unwrap();
+        assert_eq!(crate::theme::load(&dir), crate::theme::Theme::Gold);
+        assert!(APP_CSS.contains(":root[data-theme=\"classic\"]"));
+        assert!(APP_CSS.contains(":root[data-theme=\"gold\"]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

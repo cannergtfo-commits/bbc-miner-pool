@@ -1,19 +1,24 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="gold">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BBC Pool Miner</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link id="favicon" rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <header class="top">
   <div class="brand">
-    <img src="/favicon.svg" alt="" width="34" height="34">
+    <img id="brandicon" src="/favicon.svg" alt="" width="34" height="34">
     <div><b>BBC Pool Miner</b><small>Blazar Bot Chain</small></div>
   </div>
   <div class="top-right">
+    <span id="themeerror" class="theme-error hidden" role="status"></span>
+    <div id="themeswitch" class="theme-switch" role="group" aria-label="Color theme">
+      <button type="button" data-theme-choice="gold" aria-pressed="true"><i class="theme-swatch" aria-hidden="true"></i>Gold</button>
+      <button type="button" data-theme-choice="classic" aria-pressed="false"><i class="theme-swatch" aria-hidden="true"></i>Classic</button>
+    </div>
     <span id="netpill" class="pill">beta mainnet</span>
     <span id="poolpill" class="pill"><i class="dot"></i><span id="poolpilltext">pool</span></span>
     <span id="ver" class="muted"></span>
