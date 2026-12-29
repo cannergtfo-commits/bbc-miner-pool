@@ -188,8 +188,8 @@
 
           <details class="nodebox">
             <summary>Node for sending</summary>
-            <div class="hint">Sends are simulated and broadcast through a node RPC. By default this is the public node at <span class="mono">https://rpc.blazarforce.net/rpc</span>, so you do not need to run a node. You can enter your local node, <span class="mono">http://127.0.0.1:8645/rpc</span>, or another https:// node. Clear the field and save to restore the public default. Balance and activity always come from the public explorer.</div>
-            <div class="row"><input id="w-node" type="text" spellcheck="false" autocomplete="off" placeholder="https://rpc.blazarforce.net/rpc"><button class="btn small" id="w-node-save">Save</button></div>
+            <div class="hint">Sends are simulated and broadcast through a node RPC. By default this is the public node at <span class="mono" id="w-node-default"></span>, so you do not need to run a node. You can enter your local node, <span class="mono">http://127.0.0.1:8645/rpc</span>, or another HTTPS node. Clear the field and save to restore the public default. Balance and activity always come from the public explorer.</div>
+            <div class="row"><input id="w-node" type="text" spellcheck="false" autocomplete="off" placeholder=""><button class="btn small" id="w-node-save">Save</button></div>
             <div id="w-node-msg" class="hint"></div>
           </details>
         </div>

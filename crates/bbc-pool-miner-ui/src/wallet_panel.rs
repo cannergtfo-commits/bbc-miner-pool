@@ -152,6 +152,7 @@ impl WalletState {
             "explorer": net.explorer,
             "node": if net.node.is_empty() { chain::DEFAULT_PUBLIC_RPC.to_string() } else { net.node.clone() },
             "node_is_default": net.node.is_empty(),
+            "default_node": chain::DEFAULT_PUBLIC_RPC,
             "backup_pending": backup,
             "refresh_secs": chain::REFRESH_SECS,
             "recommended_confirmations": MATURITY_BLOCKS,

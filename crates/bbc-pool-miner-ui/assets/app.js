@@ -479,6 +479,8 @@
   async function walletStatus() {
     W = await api('/api/wallet/status', {});
     if (!$('w-node').value) $('w-node').value = W.node || '';
+    $('w-node-default').textContent = W.default_node || '';
+    $('w-node').placeholder = W.default_node || '';
     showWalletViews();
     if (W.wallets && W.wallets.length && !wBackup) startWalletPolling();
   }
@@ -696,7 +698,7 @@
 
   $('w-node-save').addEventListener('click', async () => {
     try {
-      const r = await api('/api/wallet/node', { node: $('w-node').value.trim() === 'https://rpc.blazarforce.net/rpc' ? '' : $('w-node').value.trim() });
+      const r = await api('/api/wallet/node', { node: $('w-node').value.trim() === W.default_node ? '' : $('w-node').value.trim() });
       $('w-node').value = r.node;
       $('w-node-msg').textContent = 'Saved.';
     } catch (e) { $('w-node-msg').textContent = e.message; }
