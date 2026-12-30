@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -25,14 +25,14 @@ bbc-contract-sdk = { path = "vendor/bbc-contract-sdk" }
 bbc-contract-env = { path = "vendor/bbc-contract-env" }
 
 # Chain crates, pinned to the inspected blazar-bot-chain commit.
-bbc-crypto = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
-bbc-types = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
-bbc-pow = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
-bbc-sdk = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
+bbc-crypto = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "b8c4af1beffe18c6b5d42f47e9e7483683a4c279" }
+bbc-types = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "b8c4af1beffe18c6b5d42f47e9e7483683a4c279" }
+bbc-pow = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "b8c4af1beffe18c6b5d42f47e9e7483683a4c279" }
+bbc-sdk = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "b8c4af1beffe18c6b5d42f47e9e7483683a4c279" }
 # Same revision as `bbc-pow`: the OpenCL kernel is generated from that verifier's
 # ProgPoW 0.9.4 program, so GPU shares match what the pool checks.
-bbc-miner-gpu = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
-bbc-vm = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "fe57f0409db597e196755673a72cea7831cb9f6e" }
+bbc-miner-gpu = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "b8c4af1beffe18c6b5d42f47e9e7483683a4c279" }
+bbc-vm = { git = "https://github.com/cannergtfo-commits/blazar-bot-chain", rev = "b8c4af1beffe18c6b5d42f47e9e7483683a4c279" }
 
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

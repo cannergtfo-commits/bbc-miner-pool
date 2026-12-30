@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish, for example v0.1.0"
+        description: "Release tag to publish, for example v0.2.0"
         required: true
         type: string
 
@@ -140,9 +140,20 @@ jobs:
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
           cat > RELEASE_NOTES.md <<EOF
-          # BBC Pool Miner ${RELEASE_TAG}
+          # BBC Miner 2 ${RELEASE_TAG}
 
           Mine on BBC mainnet at pool.blazarforce.net:3333 (GPU) or pool.blazarforce.net:3334 (CPU / AI agents). The pool fee is 0%.
+
+          ## New in BBC Miner 2
+
+          - Adjust GPU and CPU usage with a slider and presets, and pause mining.
+          - Built-in optional wallet: create a wallet or import an existing keystore, receive BBC with a QR code, follow live balance and activity, and send BBC through the public node without running your own.
+          - Gold theme by default, with a switch to the original Classic theme. The miner remembers your choice.
+          - Each GPU run keeps up to 64 candidate shares instead of 4, and the miner warns if any are still dropped.
+
+          ### Wallet backup
+
+          Back up your encrypted wallet key file and keep its password safe. There is no recovery phrase.
 
           ## Windows
 
@@ -156,7 +167,7 @@ jobs:
           2. Unpack it and run ./start-pool-miner.sh.
           3. Paste your bbc1q... payout address and click Start.
 
-          The BBC Pool Miner UI opens in your browser already set to pool.blazarforce.net:3333 when an OpenCL GPU is present, and to pool.blazarforce.net:3334 with the CPU backend otherwise.
+          BBC Miner 2 opens in your browser already set to pool.blazarforce.net:3333 when an OpenCL GPU is present, and to pool.blazarforce.net:3334 with the CPU backend otherwise.
 
           Live stats and payouts: https://pool.blazarforce.net/
 
@@ -168,7 +179,7 @@ jobs:
         with:
           tag_name: ${{ needs.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: BBC Pool Miner ${{ needs.tag.outputs.tag }}
+          name: BBC Miner 2 ${{ needs.tag.outputs.tag }}
           overwrite_files: true
           fail_on_unmatched_files: true
           make_latest: true

@@ -965,6 +965,15 @@ impl SessionRuntime {
         if let Some(verifier) = self.verifier.take() {
             let _ = verifier.join();
         }
+        {
+            let mut g = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            g.gpu_overflow_logged = None;
+        }
+        report_gpu_overflow(&self.shared.state, telemetry);
         if control.user_stopped() {
             telemetry.mark_idle();
         }
@@ -1039,6 +1048,9 @@ struct JobState {
     next_id: u64,
     pending: Vec<u64>,
     submitted: HashSet<(String, u64)>,
+    gpu_overflow: bbc_miner_gpu::layout::SearchOverflow,
+    gpu_overflow_total: bbc_miner_gpu::layout::SearchOverflow,
+    gpu_overflow_logged: Option<Instant>,
 }
 
 impl JobState {
@@ -1052,6 +1064,9 @@ impl JobState {
             next_id: 3,
             pending: Vec::new(),
             submitted: HashSet::new(),
+            gpu_overflow: Default::default(),
+            gpu_overflow_total: Default::default(),
+            gpu_overflow_logged: None,
         }
     }
 }
@@ -1301,6 +1316,8 @@ fn run_connected<S: Read + Write>(
             }
         }
 
+        report_gpu_overflow(&shared.state, telemetry);
+
         if last_hash_report.elapsed() >= Duration::from_secs(1) {
             let total = shared.hashes.load(Ordering::Relaxed);
             let delta = total.saturating_sub(last_hashes);
@@ -1361,6 +1378,27 @@ fn run_connected<S: Read + Write>(
         return SessionExit::Fatal(e);
     }
     SessionExit::Stopped
+}
+
+/// Log GPU result overflow, at most once every ten seconds.
+fn report_gpu_overflow(state: &Mutex<JobState>, telemetry: &Telemetry) {
+    let message = {
+        let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.gpu_overflow.is_empty()
+            || g.gpu_overflow_logged
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        let now = std::mem::take(&mut g.gpu_overflow);
+        let total = g.gpu_overflow_total;
+        g.gpu_overflow_logged = Some(Instant::now());
+        format!(
+            "GPU result overflow: dropped {} candidate(s), skipped {} nonce(s). Session total: {} dropped, {} skipped. This can happen while share difficulty is very low.",
+            now.dropped, now.skipped_nonces, total.dropped, total.skipped_nonces
+        )
+    };
+    telemetry.log("warn", "share", &message);
 }
 
 fn io_to_exit(control: &SessionControl, fatal: &Mutex<Option<String>>, err: String) -> SessionExit {
@@ -1603,7 +1641,16 @@ fn worker_loop(
             }
             let step = if gpu { GPU_CHECK_CHUNK.min(left) } else { left };
             let search_start = at;
-            match backend.search(&pre, j.height, at, step, target, control.stop_flag()) {
+            let result = backend.search(&pre, j.height, at, step, target, control.stop_flag());
+            if gpu {
+                let overflow = backend.take_overflow();
+                if !overflow.is_empty() {
+                    let mut g = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.gpu_overflow.add(overflow);
+                    g.gpu_overflow_total.add(overflow);
+                }
+            }
+            match result {
                 Ok(cands) => {
                     hashes.fetch_add(step, Ordering::Relaxed);
                     at = at.wrapping_add(step);
