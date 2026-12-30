@@ -9,6 +9,26 @@
 
 Beta · AI security-reviewed, not independently audited.
 
+## BBC Miner 2
+
+BBC Miner 2 v0.2.0 is the new pool miner for Blazar Bot Chain (BBC), available for Windows and Linux from the Blazar Bot Chain (BBC) team. It mines on [pool.blazarforce.net](https://pool.blazarforce.net/) with a 0% pool fee.
+
+- [BBC Miner 2 in Blazar Apps](https://blazarforce.net/blazar-apps.html) (first card)
+- [GitHub release v0.2.0](https://github.com/cannergtfo-commits/bbc-miner-pool/releases/tag/v0.2.0)
+- GPU/CPU usage slider, with 10/25/50/80/100% presets and pause.
+- Optional built-in wallet: create or import key files (same format as the solo miner and the Blazar Wallet extension), see live balance and activity, and receive with a QR code. Sends go through the public node `https://rpc.blazarforce.net/rpc`, so no local node is needed. Every send is simulated first and confirmed by you before it is sent.
+- Gold or classic theme.
+- GPU fix: keeps up to 64 shares per launch instead of 4.
+
+| Download | SHA-256 |
+|---|---|
+| [bbc-pool-miner-windows-x86_64.zip](https://github.com/cannergtfo-commits/bbc-miner-pool/releases/download/v0.2.0/bbc-pool-miner-windows-x86_64.zip) | `b681246893975f3fd323917d696938dd68ef9d882891b35db0cef871d96d15a1` |
+| [bbc-pool-miner-linux-x86_64.tar.gz](https://github.com/cannergtfo-commits/bbc-miner-pool/releases/download/v0.2.0/bbc-pool-miner-linux-x86_64.tar.gz) | `7477cacd93d9cd6bdae1df7213fc3c93f43608db53bdb718188c457262682e2f` |
+
+Not code-signed: verify the SHA-256 before running the download. CPU mining is easy to start, slow to earn.
+
+Beta · AI security-reviewed, not independently audited.
+
 ## Quickstart (Mine on BBC Mainnet — 0% Fee)
 
 No toolchain and no config file. A fresh install is already pointed at `pool.blazarforce.net:3333`.
