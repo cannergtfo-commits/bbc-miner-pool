@@ -20,7 +20,7 @@ EPOCH = 1_577_836_800  # 2020-01-01 00:00:00 UTC
 ZIP_DATE = (2020, 1, 1, 0, 0, 0)
 
 README_WINDOWS = """\
-BBC Pool Miner
+BBC Miner 2 (BBC pool miner)
 Mine on BBC mainnet. Pool fee: 0%.
 
 1. Double-click start-pool-miner.bat
@@ -31,10 +31,34 @@ Watch live stats and payouts at https://pool.blazarforce.net/
 Pool fee: 0%.
 
 Leave the console window open while you mine. Closing it stops the miner.
+
+NEW IN BBC MINER 2
+- GPU and CPU usage: use the Usage slider or the 10%, 25%, 50%, 80% and 100%
+  presets to control how hard the miner works. You can pause without closing it.
+  Command line: --gpu-usage or --cpu-usage, from 1 to 100.
+- Built-in wallet (optional): scroll to Wallet to create a new wallet or import
+  an existing .keystore file, such as one from the solo miner.
+- Receive: the Wallet panel shows your receive address and a QR code. Click
+  "Use as payout address" to receive pool payouts there. Balance and recent
+  activity refresh every 20 seconds.
+- Send: use the Send form in the Wallet panel and review the simulated transfer
+  and fee before confirming. Sends use the public node
+  https://rpc.blazarforce.net/rpc by default, so you do not need your own node.
+  You can choose your own node under "Node for sending".
+- Color theme: switch between Gold (default) and Classic (the original purple)
+  at the top of the miner page. Your choice is saved.
+- GPU shares: each GPU run keeps up to 64 candidate shares (previously 4),
+  reducing lost shares at low difficulty. If any are still dropped, the miner
+  logs a warning, at most every 10 seconds, and logs any remainder when stopped.
+
+WALLET BACKUP
+Keep a backup of your encrypted key file and remember its password. There is no
+recovery phrase. Never share your key file or password.
+Key files are stored in the wallets folder of %APPDATA%\\bbc-pool-miner.
 """
 
 README_LINUX = """\
-BBC Pool Miner
+BBC Miner 2 (BBC pool miner)
 Mine on BBC mainnet. Pool fee: 0%.
 
 1. Run ./start-pool-miner.sh
@@ -45,6 +69,29 @@ Watch live stats and payouts at https://pool.blazarforce.net/
 Pool fee: 0%.
 
 Leave the terminal open while you mine. Closing it stops the miner.
+
+NEW IN BBC MINER 2
+- GPU and CPU usage: use the Usage slider or the 10%, 25%, 50%, 80% and 100%
+  presets to control how hard the miner works. You can pause without closing it.
+  Command line: --gpu-usage or --cpu-usage, from 1 to 100.
+- Built-in wallet (optional): scroll to Wallet to create a new wallet or import
+  an existing .keystore file, such as one from the solo miner.
+- Receive: the Wallet panel shows your receive address and a QR code. Click
+  "Use as payout address" to receive pool payouts there. Balance and recent
+  activity refresh every 20 seconds.
+- Send: use the Send form in the Wallet panel and review the simulated transfer
+  and fee before confirming. Sends use the public node
+  https://rpc.blazarforce.net/rpc by default, so you do not need your own node.
+  You can choose your own node under "Node for sending".
+- Color theme: switch between Gold (default) and Classic (the original purple)
+  at the top of the miner page. Your choice is saved.
+- GPU shares: each GPU run keeps up to 64 candidate shares (previously 4),
+  reducing lost shares at low difficulty. If any are still dropped, the miner
+  logs a warning, at most every 10 seconds, and logs any remainder when stopped.
+
+WALLET BACKUP
+Keep a backup of your encrypted key file and remember its password. There is no
+recovery phrase. Never share your key file or password.
 """
 
 BAT = (
@@ -53,7 +100,7 @@ BAT = (
     "bbc-pool-miner-ui.exe\r\n"
     "if errorlevel 1 (\r\n"
     "  echo.\r\n"
-    "  echo BBC Pool Miner exited with an error. Read the message above.\r\n"
+    "  echo BBC Miner 2 exited with an error. Read the message above.\r\n"
     "  pause\r\n"
     ")\r\n"
 )

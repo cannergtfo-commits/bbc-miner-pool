@@ -178,13 +178,13 @@ version = "0.1.0-beta.1"
 
 [[package]]
 name = "bbc-contract-sdk"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 
 [[package]]
 name = "bbc-crypto"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 dependencies = [
  "argon2",
  "bech32",
@@ -200,8 +200,8 @@ dependencies = [
 
 [[package]]
 name = "bbc-gpu-ffi"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -212,8 +212,8 @@ dependencies = [
 
 [[package]]
 name = "bbc-miner-gpu"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 dependencies = [
  "bbc-gpu-ffi",
  "bbc-pow",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bbc-crypto",
  "bbc-pool-protocol",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-miner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bbc-crypto",
  "bbc-miner-gpu",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-miner-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bbc-crypto",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bbc-crypto",
@@ -311,8 +311,8 @@ dependencies = [
 
 [[package]]
 name = "bbc-pow"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -323,8 +323,8 @@ dependencies = [
 
 [[package]]
 name = "bbc-sdk"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -332,8 +332,8 @@ dependencies = [
 
 [[package]]
 name = "bbc-types"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 dependencies = [
  "bbc-crypto",
  "ruint",
@@ -342,10 +342,10 @@ dependencies = [
 
 [[package]]
 name = "bbc-vm"
-version = "0.1.0-beta.1"
-source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e#fe57f0409db597e196755673a72cea7831cb9f6e"
+version = "0.1.0-beta.3.2"
+source = "git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=b8c4af1beffe18c6b5d42f47e9e7483683a4c279#b8c4af1beffe18c6b5d42f47e9e7483683a4c279"
 dependencies = [
- "bbc-contract-sdk 0.1.0-beta.1 (git+https://github.com/cannergtfo-commits/blazar-bot-chain?rev=fe57f0409db597e196755673a72cea7831cb9f6e)",
+ "bbc-contract-sdk 0.1.0-beta.3.2",
  "bbc-crypto",
  "bbc-types",
  "thiserror",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "pool-payout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bbc-contract-env",
  "bbc-contract-sdk 0.1.0-beta.1",

@@ -46,6 +46,11 @@ pub trait MineBackend: Send {
         "unknown"
     }
 
+    /// Take GPU candidates dropped or nonces skipped since the previous call.
+    fn take_overflow(&mut self) -> bbc_miner_gpu::layout::SearchOverflow {
+        bbc_miner_gpu::layout::SearchOverflow::default()
+    }
+
     /// Human-readable device name (GPU model, or the backend label).
     fn device_label(&self) -> String {
         self.name().to_string()
@@ -146,6 +151,7 @@ struct LinkedGpu {
     kind: &'static str,
     miner: Box<dyn GpuMiner>,
     cfg: bbc_pow::progpow::ProgPowConfig,
+    overflow: bbc_miner_gpu::layout::SearchOverflow,
 }
 
 impl LinkedGpu {
@@ -157,6 +163,7 @@ impl LinkedGpu {
             kind,
             miner,
             cfg: *algo.config(),
+            overflow: bbc_miner_gpu::layout::SearchOverflow::default(),
         })
     }
 }
@@ -187,10 +194,9 @@ impl MineBackend for LinkedGpu {
                 break;
             }
             let n = left.min(GPU_STOP_CHUNK);
-            let hits = self
-                .miner
-                .search(&preimage.0, cursor, n, hi)
-                .map_err(gpu_msg)?;
+            let hits = self.miner.search(&preimage.0, cursor, n, hi);
+            self.overflow.add(self.miner.take_overflow());
+            let hits = hits.map_err(gpu_msg)?;
             cursor = cursor.wrapping_add(n);
             left = left.saturating_sub(n);
             for nonce in hits {
@@ -204,6 +210,10 @@ impl MineBackend for LinkedGpu {
             }
         }
         Ok(out)
+    }
+
+    fn take_overflow(&mut self) -> bbc_miner_gpu::layout::SearchOverflow {
+        std::mem::take(&mut self.overflow)
     }
 
     fn name(&self) -> &'static str {
