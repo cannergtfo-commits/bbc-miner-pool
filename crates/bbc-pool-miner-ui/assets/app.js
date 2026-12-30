@@ -56,14 +56,59 @@
     const max = Math.max(...hist, 1) * 1.15;
     const step = c.width / 89;
     const y = (v) => c.height - 6 - (v / max) * (c.height - 14);
+    const css = getComputedStyle(document.documentElement);
+    const color = (name) => css.getPropertyValue(name).trim();
     const grad = g.createLinearGradient(0, 0, c.width, 0);
-    grad.addColorStop(0, '#7c5cff'); grad.addColorStop(1, '#19d3ff');
+    grad.addColorStop(0, color('--chart-0'));
+    if (color('--chart-mid-at') !== '0') grad.addColorStop(parseFloat(color('--chart-mid-at')), color('--chart-mid'));
+    grad.addColorStop(1, color('--chart-1'));
     g.beginPath();
     hist.forEach((v, i) => { const x = (90 - hist.length + i) * step; i ? g.lineTo(x, y(v)) : g.moveTo(x, y(v)); });
     g.strokeStyle = grad; g.lineWidth = 2.5; g.lineJoin = 'round'; g.stroke();
     g.lineTo(c.width, c.height); g.lineTo((90 - hist.length) * step, c.height); g.closePath();
-    g.fillStyle = 'rgba(124,92,255,.14)'; g.fill();
+    g.fillStyle = color('--chart-fill'); g.fill();
   }
+
+  // Visual theme only. The miner program saves the choice, because its port changes per launch.
+  let themeSaving = false;
+  function applyTheme(choice) {
+    const theme = choice === 'classic' ? 'classic' : 'gold';
+    if (document.documentElement.dataset.theme === theme && lastTheme === theme) return;
+    lastTheme = theme;
+    document.documentElement.dataset.theme = theme;
+    const icon = theme === 'classic' ? '/favicon-classic.svg' : '/favicon-gold.svg';
+    document.querySelector('link[rel="icon"]').setAttribute('href', icon);
+    $('brandicon').setAttribute('src', icon);
+    document.querySelectorAll('#themeswitch button').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.themeChoice === theme));
+    });
+    drawSpark();
+  }
+  let lastTheme = '';
+  function showThemeError(text) {
+    const e = $('themeerror');
+    e.textContent = text;
+    e.classList.toggle('hidden', !text);
+  }
+  document.querySelectorAll('#themeswitch button').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const choice = b.dataset.themeChoice;
+      const previous = document.documentElement.dataset.theme;
+      if (!token || themeSaving || choice === previous) return;
+      themeSaving = true;
+      showThemeError('');
+      applyTheme(choice);
+      try {
+        const r = await api('/api/theme', { theme: choice });
+        applyTheme(r.theme);
+      } catch (e) {
+        applyTheme(previous);
+        showThemeError('Could not save theme: ' + e.message);
+      } finally {
+        themeSaving = false;
+      }
+    });
+  });
 
   function setBanner(text, bad) {
     const b = $('banner');
@@ -397,9 +442,273 @@
       render(st);
     } catch (e) { setBanner('Lost contact with the BBC Pool Miner program: ' + e.message, true); }
   }
+
+  // ---- Built-in wallet ----
+  let W = null;
+  let wTimer = 0;
+  let wPendingId = '';
+  let wBackup = null;
+  let wRefreshing = false;
+  let sentTx = '';
+
+  function wErr(id, text) { $(id).textContent = text || ''; }
+
+  function showWalletViews() {
+    const has = W && W.wallets && W.wallets.length > 0;
+    const backup = !!wBackup;
+    $('w-backup').classList.toggle('hidden', !backup);
+    $('w-setup').classList.toggle('hidden', backup || has);
+    $('w-view').classList.toggle('hidden', backup || !has);
+    const sel = $('w-select');
+    sel.classList.toggle('hidden', !has || backup);
+    if (has) {
+      const sig = W.wallets.join(',') + '|' + (W.current || '');
+      if (sel.dataset.sig !== sig) {
+        sel.dataset.sig = sig;
+        sel.textContent = '';
+        W.wallets.forEach((a) => {
+          const o = el('option', '', a.slice(0, 14) + '…' + a.slice(-8));
+          o.value = a;
+          sel.appendChild(o);
+        });
+      }
+      if (W.current) sel.value = W.current;
+    }
+  }
+
+  async function walletStatus() {
+    W = await api('/api/wallet/status', {});
+    if (!$('w-node').value) $('w-node').value = W.node || '';
+    $('w-node-default').textContent = W.default_node || '';
+    $('w-node').placeholder = W.default_node || '';
+    showWalletViews();
+    if (W.wallets && W.wallets.length && !wBackup) startWalletPolling();
+  }
+
+  function startWalletPolling() {
+    if (wTimer) return;
+    refreshWallet();
+    wTimer = setInterval(refreshWallet, Math.max(15, (W && W.refresh_secs) || 20) * 1000);
+  }
+
+  function shortAddr(a) { return a ? a.slice(0, 12) + '…' + a.slice(-6) : ''; }
+
+  function renderActivity(list) {
+    const box = $('w-activity');
+    box.textContent = '';
+    if (!list || !list.length) { box.appendChild(el('div', 'hint', 'No activity yet.')); return; }
+    list.forEach((t) => {
+      const row = el('div', 'act');
+      const label = t.direction === 'in' ? 'Received' : (t.direction === 'mined' ? 'Mined' : (t.direction === 'self' ? 'Self' : 'Sent'));
+      row.appendChild(el('span', 'dir ' + t.direction, label));
+      const mid = el('div');
+      mid.appendChild(el('div', '', (t.amount == null ? '' : t.amount + ' BBC')));
+      if (t.counterparty) mid.appendChild(el('div', 'cp', (t.direction === 'in' ? 'from ' : 'to ') + t.counterparty));
+      else if (t.height != null) mid.appendChild(el('div', 'cp', 'block ' + t.height));
+      row.appendChild(mid);
+      const confirmed = t.state === 'Confirmed';
+      row.appendChild(el('span', 'badge ' + (confirmed ? 'confirmed' : 'pending'),
+        (confirmed ? 'Confirmed' : 'Pending') + ' · ' + (t.confirmations || 0) + '/' + (t.needed || 120)));
+      if (t.explorer) {
+        const a = el('a', '', 'explorer');
+        a.href = t.explorer; a.target = '_blank'; a.rel = 'noopener noreferrer';
+        row.appendChild(a);
+      } else row.appendChild(el('span'));
+      box.appendChild(row);
+    });
+  }
+
+  function toast(text) {
+    const t = $('w-toast');
+    t.textContent = text;
+    t.classList.remove('hidden');
+    setTimeout(() => t.classList.add('hidden'), 8000);
+  }
+
+  async function refreshWallet() {
+    if (wRefreshing || !token || wBackup) return;
+    wRefreshing = true;
+    try {
+      const r = await api('/api/wallet/refresh', {});
+      $('w-addr').textContent = r.address;
+      $('w-bal').textContent = r.balance == null ? '–' : r.balance + ' BBC';
+      $('w-spend').textContent = r.spendable == null ? '–' : r.spendable + ' BBC';
+      $('w-locked').textContent = r.locked == null ? '–' : r.locked + ' BBC';
+      $('w-source').textContent = 'Live from ' + r.source + (r.height != null ? ' · block ' + r.height : '') + ' · refreshes every 20 s';
+      if ($('w-qr').dataset.addr !== r.address) {
+        $('w-qr').dataset.addr = r.address;
+        // The SVG is generated by this program; parse it as an image document, never as HTML.
+        const qr = $('w-qr');
+        qr.textContent = '';
+        if (r.qr_svg) {
+          const doc = new DOMParser().parseFromString(r.qr_svg, 'image/svg+xml');
+          const svg = doc.documentElement;
+          if (svg && svg.nodeName === 'svg') qr.appendChild(document.importNode(svg, true));
+        }
+      }
+      renderActivity(r.activity);
+      if (r.new_incoming && r.new_incoming.length) {
+        toast('New incoming BBC: ' + r.new_incoming.length + ' new item' + (r.new_incoming.length > 1 ? 's' : ''));
+      }
+      if (sentTx) updateSent();
+      wErr('w-err', '');
+    } catch (e) {
+      wErr('w-err', 'Could not refresh the wallet: ' + e.message);
+    } finally {
+      wRefreshing = false;
+    }
+  }
+
+  async function updateSent() {
+    try {
+      const t = await api('/api/wallet/tx', { txid: sentTx });
+      const st = $('w-s-state');
+      st.textContent = t.state + ' · ' + t.confirmations + '/' + t.needed + ' confirmations';
+      st.className = t.state === 'Confirmed' ? 'ok' : 'warn';
+    } catch (e) { /* keep last status */ }
+  }
+
+  $('w-create').addEventListener('click', async () => {
+    wErr('w-setup-err', '');
+    const p1 = $('w-pw1').value, p2 = $('w-pw2').value;
+    try {
+      const r = await api('/api/wallet/create', { password: p1, confirm: p2, saved_ack: $('w-acksaved').checked });
+      $('w-pw1').value = ''; $('w-pw2').value = '';
+      wBackup = r;
+      $('w-backup-addr').textContent = r.address;
+      $('w-backup-file').textContent = r.file;
+      $('w-saved').checked = false;
+      $('w-saved-btn').disabled = true;
+      showWalletViews();
+    } catch (e) { wErr('w-setup-err', e.message); }
+  });
+  $('w-saved').addEventListener('change', () => { $('w-saved-btn').disabled = !$('w-saved').checked; });
+  $('w-download').addEventListener('click', () => {
+    if (!wBackup) return;
+    const bin = atob(wBackup.keystore_b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = wBackup.filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
+  $('w-saved-btn').addEventListener('click', async () => {
+    if (!wBackup || !$('w-saved').checked) return;
+    try { await api('/api/wallet/backup-saved', { address: wBackup.address }); } catch (e) { /* ignore */ }
+    wBackup = null;
+    await walletStatus();
+    refreshWallet();
+  });
+
+  $('w-import').addEventListener('click', async () => {
+    wErr('w-setup-err', '');
+    const f = $('w-import-file').files[0];
+    if (!f) { wErr('w-setup-err', 'Choose a .keystore file first.'); return; }
+    try {
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let bin = '';
+      buf.forEach((b) => { bin += String.fromCharCode(b); });
+      const r = await api('/api/wallet/import', { keystore_b64: btoa(bin), password: $('w-import-pw').value });
+      $('w-import-pw').value = '';
+      $('w-import-file').value = '';
+      await api('/api/wallet/select', { address: r.address });
+      await walletStatus();
+      refreshWallet();
+    } catch (e) { wErr('w-setup-err', e.message); }
+  });
+
+  $('w-select').addEventListener('change', async () => {
+    try {
+      await api('/api/wallet/select', { address: $('w-select').value });
+      $('w-qr').dataset.addr = '';
+      await walletStatus();
+      refreshWallet();
+    } catch (e) { wErr('w-err', e.message); }
+  });
+
+  $('w-copy').addEventListener('click', async () => {
+    const a = $('w-addr').textContent;
+    try { await navigator.clipboard.writeText(a); $('w-copy').textContent = 'Copied'; }
+    catch (e) {
+      const r = document.createRange(); r.selectNodeContents($('w-addr'));
+      const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+      $('w-copy').textContent = 'Press Ctrl+C';
+    }
+    setTimeout(() => { $('w-copy').textContent = 'Copy'; }, 1500);
+  });
+
+  $('w-payout').addEventListener('click', async () => {
+    const a = $('w-addr').textContent;
+    if (!a) return;
+    $('address').value = a;
+    $('address').dispatchEvent(new Event('input', { bubbles: true }));
+    try {
+      await api('/api/settings', { address: a });
+      $('w-payout-msg').textContent = 'Payout address set.';
+    } catch (e) { $('w-payout-msg').textContent = e.message; }
+  });
+
+  $('w-review').addEventListener('click', async () => {
+    wErr('w-send-err', '');
+    $('w-review').disabled = true;
+    $('w-review').textContent = 'Simulating…';
+    try {
+      const r = await api('/api/wallet/send/prepare', {
+        to: $('w-to').value.trim(), amount: $('w-amount').value.trim(), password: $('w-send-pw').value
+      });
+      $('w-send-pw').value = '';
+      wPendingId = r.id;
+      $('w-c-from').textContent = r.from;
+      $('w-c-to').textContent = r.to;
+      $('w-c-amount').textContent = r.amount + ' BBC';
+      $('w-c-fee').textContent = r.fee_cap + ' BBC';
+      $('w-c-total').textContent = r.total_max + ' BBC';
+      $('w-c-sim').textContent = 'Simulation passed (gas used ' + r.gas_used + '). Node: ' + r.node + '. Nothing has been sent yet.';
+      $('w-confirm').classList.remove('hidden');
+      $('w-sent').classList.add('hidden');
+    } catch (e) { wErr('w-send-err', e.message); }
+    finally { $('w-review').disabled = false; $('w-review').textContent = 'Review send'; }
+  });
+
+  $('w-cancel').addEventListener('click', async () => {
+    try { await api('/api/wallet/send/cancel', { id: wPendingId }); } catch (e) { /* ignore */ }
+    wPendingId = '';
+    $('w-confirm').classList.add('hidden');
+  });
+
+  $('w-send').addEventListener('click', async () => {
+    wErr('w-send-err', '');
+    $('w-send').disabled = true;
+    try {
+      const r = await api('/api/wallet/send/confirm', { id: wPendingId });
+      wPendingId = '';
+      $('w-confirm').classList.add('hidden');
+      $('w-sent').classList.remove('hidden');
+      $('w-s-txid').textContent = r.txid;
+      $('w-s-link').href = r.explorer;
+      sentTx = r.txid;
+      $('w-s-state').textContent = 'Pending · 0/' + r.needed + ' confirmations';
+      $('w-to').value = ''; $('w-amount').value = '';
+      refreshWallet();
+    } catch (e) { wErr('w-send-err', e.message); }
+    finally { $('w-send').disabled = false; }
+  });
+
+  $('w-node-save').addEventListener('click', async () => {
+    try {
+      const r = await api('/api/wallet/node', { node: $('w-node').value.trim() === W.default_node ? '' : $('w-node').value.trim() });
+      $('w-node').value = r.node;
+      $('w-node-msg').textContent = 'Saved.';
+    } catch (e) { $('w-node-msg').textContent = e.message; }
+  });
+
+  applyTheme(document.documentElement.dataset.theme);
   (async () => {
     if (!await redeem()) return;
     await tick();
+    walletStatus().catch((e) => wErr('w-err', e.message));
     setInterval(tick, 1000);
   })();
 })();

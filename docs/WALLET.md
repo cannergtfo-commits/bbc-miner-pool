@@ -36,3 +36,27 @@ prints the txid and `https://explorer.blazarforce.net/#/tx/<txid>` and tracks
 confirmations up to 120.
 
 Use `--from bbc1…` when more than one keystore is present.
+
+## Node for sending
+
+The graphical miner's Wallet panel and the `send`, `receive`, and `address`
+commands use the public HTTPS node `https://rpc.blazarforce.net/rpc` by default.
+The wallet signs transactions on your computer and sends only signed transactions
+to the node. Every send is simulated first and broadcast only if the simulation
+succeeds. The graphical Wallet panel reads balances and activity from the public
+explorer.
+
+To use a local node, open **Node for sending** in the Wallet panel and save
+`http://127.0.0.1:8645/rpc`, or save another `https://` node URL. Clear the field
+and save to restore the public default. The choice is remembered.
+On the command line:
+
+```sh
+bbc-pool-miner send --to bbc1EXTENSION_ADDRESS --amount 1.5 --rpc http://127.0.0.1:8645/rpc
+bbc-pool-miner receive --rpc https://node.example.com/rpc
+```
+
+Plain HTTP is allowed only for a node on the same computer. Wallet network calls
+are spaced at least 150 ms apart. If the public node rate-limits requests
+(HTTP 429), the wallet stops and tells you how long to wait; it does not
+automatically retry a send.

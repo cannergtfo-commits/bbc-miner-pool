@@ -19,6 +19,7 @@ pub mod engine;
 pub mod tls;
 pub mod usage;
 pub mod wallet;
+pub mod wallet_rpc;
 
 pub use backend::{
     CpuBackend, GpuInventory, MineBackend, backend_from_name, gpu_inventory, nonce_in_range,

@@ -24,6 +24,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
+const FAVICON_CLASSIC: &str = include_str!("../assets/favicon-classic.svg");
 
 const MAX_BODY: usize = 16 * 1024;
 /// After a session stays authorized this long, reconnect backoff resets to 1s.
@@ -116,6 +117,10 @@ pub fn check_request(
     if !origin_ok(h, port) {
         return Err(StatusCode::FORBIDDEN);
     }
+    // Wallet endpoints also refuse requests that carry no Origin at all.
+    if path.starts_with("/api/wallet/") && !h.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if let Some(site) = h.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && site != "same-origin"
         && site != "none"
@@ -189,9 +194,11 @@ struct AppInner {
     data: PathBuf,
     launch_nonce: Mutex<LaunchNonce>,
     settings: Mutex<Settings>,
+    theme: Mutex<crate::theme::Theme>,
     run: Mutex<Run>,
     seq: Mutex<u64>,
     gpus: Mutex<Option<bbc_pool_miner::GpuInventory>>,
+    wallet: crate::wallet_panel::WalletState,
 }
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -204,17 +211,19 @@ impl App {
         let gpus = gpu_inventory();
         let settings =
             settings::load_with_opencl(&data.join("settings.json"), !gpus.opencl.is_empty());
+        let theme = crate::theme::load(&data);
         Self {
             inner: Arc::new(AppInner {
                 token,
                 port,
-                data,
+                data: data.clone(),
                 launch_nonce: Mutex::new(LaunchNonce {
                     value: nonce,
                     expires: Instant::now() + Duration::from_secs(60),
                     used: false,
                 }),
                 settings: Mutex::new(settings),
+                theme: Mutex::new(theme),
                 run: Mutex::new(Run {
                     control: None,
                     telemetry: None,
@@ -222,6 +231,7 @@ impl App {
                 }),
                 seq: Mutex::new(0),
                 gpus: Mutex::new(Some(gpus)),
+                wallet: crate::wallet_panel::WalletState::new(data),
             }),
         }
     }
@@ -284,6 +294,7 @@ impl App {
         let address_ok = settings.address_ok();
         json!({
             "version": VERSION,
+            "theme": *lk(&self.inner.theme),
             "cpu_cores": Self::cpu_cores(),
             "settings": {
                 "pool": settings.pool,
@@ -461,19 +472,34 @@ impl App {
 
     fn handle_get(&self, path: &str) -> Response {
         match path {
-            "/" | "/index.html" => asset("text/html; charset=utf-8", INDEX_HTML),
+            "/" | "/index.html" => asset(
+                "text/html; charset=utf-8",
+                crate::theme::render_index(INDEX_HTML, *lk(&self.inner.theme)),
+            ),
             "/app.js" => asset("text/javascript; charset=utf-8", APP_JS),
             "/app.css" => asset("text/css; charset=utf-8", APP_CSS),
-            "/favicon.svg" => asset("image/svg+xml", FAVICON),
+            "/favicon.svg" => asset(
+                "image/svg+xml",
+                match *lk(&self.inner.theme) {
+                    crate::theme::Theme::Gold => FAVICON,
+                    crate::theme::Theme::Classic => FAVICON_CLASSIC,
+                },
+            ),
+            "/favicon-gold.svg" => asset("image/svg+xml", FAVICON),
+            "/favicon-classic.svg" => asset("image/svg+xml", FAVICON_CLASSIC),
             "/api/state" => json_ok(self.snapshot_json()),
             _ => (StatusCode::NOT_FOUND, "not found").into_response(),
         }
     }
 
     fn handle_post(&self, path: &str, body: &[u8]) -> Response {
+        if path.starts_with("/api/wallet/") {
+            return self.wallet_post(path, body);
+        }
         match path {
             "/api/session" => self.session(body),
             "/api/settings" => self.patch_settings(body),
+            "/api/theme" => self.set_theme(body),
             "/api/validate-address" => self.validate_address(body),
             "/api/mine/start" => match self.start_mining() {
                 Ok(()) => json_ok(self.snapshot_json()),
@@ -492,6 +518,49 @@ impl App {
                 Err(e) => json_status(StatusCode::BAD_REQUEST, json!({"error": e})),
             },
             _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    }
+
+    fn wallet_post(&self, path: &str, body: &[u8]) -> Response {
+        let v: Value = if body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return json_status(StatusCode::BAD_REQUEST, json!({"error": "bad json"}));
+                }
+            }
+        };
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let opt = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let w = &self.inner.wallet;
+        let r: Result<Value, String> = match path {
+            "/api/wallet/status" => Ok(w.status()),
+            "/api/wallet/create" => w.create(
+                &s("password"),
+                &s("confirm"),
+                v.get("saved_ack").and_then(Value::as_bool).unwrap_or(false),
+            ),
+            "/api/wallet/backup-saved" => Ok(w.backup_saved(&s("address"))),
+            "/api/wallet/import" => w.import(&s("keystore_b64"), &s("password")),
+            "/api/wallet/select" => w.select(&s("address")),
+            "/api/wallet/node" => w.set_node(&s("node")),
+            "/api/wallet/refresh" => w.refresh(opt("address").as_deref()),
+            "/api/wallet/send/prepare" => w.prepare(
+                opt("from").as_deref(),
+                &s("to"),
+                &s("amount"),
+                &s("password"),
+            ),
+            "/api/wallet/send/confirm" => w.confirm(&s("id")),
+            "/api/wallet/send/cancel" => Ok(w.cancel(&s("id"))),
+            "/api/wallet/tx" => w.tx_status(&s("txid")),
+            _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        };
+        match r {
+            Ok(v) => json_ok(v),
+            Err(e) => json_status(StatusCode::BAD_REQUEST, json!({ "error": e })),
         }
     }
 
@@ -575,6 +644,22 @@ impl App {
         Ok(())
     }
 
+    /// Save the visual theme. Allowed while mining; does not touch mining settings.
+    fn set_theme(&self, body: &[u8]) -> Response {
+        let Ok(req) = serde_json::from_slice::<crate::theme::ThemeFile>(body) else {
+            return json_status(StatusCode::BAD_REQUEST, json!({"error": "unknown theme"}));
+        };
+        let mut theme = lk(&self.inner.theme);
+        if let Err(e) = crate::theme::save(&self.inner.data, req.theme) {
+            return json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": format!("could not save theme: {e}")}),
+            );
+        }
+        *theme = req.theme;
+        json_ok(json!({ "theme": req.theme }))
+    }
+
     fn validate_address(&self, body: &[u8]) -> Response {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -591,8 +676,8 @@ impl App {
     }
 }
 
-fn asset(ctype: &'static str, body: &'static str) -> Response {
-    let mut res = Response::new(Body::from(body));
+fn asset(ctype: &'static str, body: impl Into<Body>) -> Response {
+    let mut res = Response::new(body.into());
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -981,5 +1066,162 @@ mod tests {
         );
         assert_eq!(backoff_after_disconnect(grown, None), grown);
         assert_eq!(doubled_backoff(Duration::from_secs(16)), MAX_BACKOFF);
+    }
+    #[tokio::test]
+    async fn theme_defaults_to_gold_and_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("bbc-pool-ui-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mining = r#"{"worker":"rig1","gpu_usage":80,"cpu_usage":50}"#;
+        std::fs::write(dir.join("settings.json"), mining).unwrap();
+        let make = || {
+            test_router(App::new(
+                9,
+                "tokentokentoken".into(),
+                "ab".repeat(16),
+                dir.clone(),
+            ))
+        };
+        async fn call(
+            router: &axum::Router,
+            method: &str,
+            path: &str,
+            body: &str,
+            auth: bool,
+        ) -> (StatusCode, String) {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1:9")
+                .header("content-type", "application/json");
+            if auth {
+                b = b.header("x-bbc-token", "tokentokentoken");
+            }
+            let res = router
+                .clone()
+                .oneshot(b.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        let router = make();
+        assert_eq!(state_of(&router).await["theme"], "gold");
+        assert!(
+            call(&router, "GET", "/", "", false)
+                .await
+                .1
+                .contains("data-theme=\"gold\"")
+        );
+        assert_eq!(
+            call(&router, "GET", "/favicon.svg", "", false).await.1,
+            FAVICON
+        );
+        let classic = r#"{"theme":"classic"}"#;
+        assert_eq!(
+            call(&router, "POST", "/api/theme", classic, false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&router, "POST", "/api/theme", r#"{"theme":"other"}"#, true)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&router, "POST", "/api/theme", classic, true).await.0,
+            StatusCode::OK
+        );
+        drop(router);
+
+        let router = make();
+        assert_eq!(state_of(&router).await["theme"], "classic");
+        let (_, html) = call(&router, "GET", "/", "", false).await;
+        assert!(html.contains("<html lang=\"en\" data-theme=\"classic\">"));
+        assert!(html.contains("<img id=\"brandicon\" src=\"/favicon-classic.svg\""));
+        assert_eq!(
+            call(&router, "GET", "/favicon.svg", "", false).await.1,
+            FAVICON_CLASSIC
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json")).unwrap(),
+            mining
+        );
+        assert_eq!(
+            call(&router, "POST", "/api/theme", r#"{"theme":"gold"}"#, true)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(crate::theme::load(&dir), crate::theme::Theme::Gold);
+        std::fs::write(dir.join("theme.json"), "broken").unwrap();
+        assert_eq!(crate::theme::load(&dir), crate::theme::Theme::Gold);
+        assert!(APP_CSS.contains(":root[data-theme=\"classic\"]"));
+        assert!(APP_CSS.contains(":root[data-theme=\"gold\"]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        for data in [&b""[..], b"f", b"fo", b"foo", b"foob", b"BBCKEYS1\x00\xff"] {
+            let enc = crate::wallet_panel::b64_encode(data);
+            assert_eq!(crate::wallet_panel::b64_decode(&enc).unwrap(), data);
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_endpoints_require_token_and_origin() {
+        let dir = std::env::temp_dir().join(format!("bbc-ui-wallet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(9, "tok".into(), "nonce".into(), dir.clone());
+        let router = test_router(app);
+        let call = |origin: Option<&'static str>, token: Option<&'static str>| {
+            let mut b = Request::builder()
+                .method("POST")
+                .uri("/api/wallet/status")
+                .header("host", "127.0.0.1:9")
+                .header("content-type", "application/json");
+            if let Some(o) = origin {
+                b = b.header("origin", o);
+            }
+            if let Some(t) = token {
+                b = b.header("x-bbc-token", t);
+            }
+            b.body(Body::from("{}")).unwrap()
+        };
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://127.0.0.1:9"), Some("tok")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = router
+            .clone()
+            .oneshot(call(None, Some("tok")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://evil.example"), Some("tok")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://127.0.0.1:9"), None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = router
+            .clone()
+            .oneshot(call(Some("http://127.0.0.1:9"), Some("wrong")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

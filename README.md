@@ -42,6 +42,12 @@ bbc-pool-miner --pool pool.blazarforce.net:3334 --address bbc1q... --backend cpu
 
 `--gpu-usage` and `--cpu-usage` accept `1`–`100`. The last value is saved in the miner data folder (`miner-prefs.json` next to the UI `settings.json`) and reused when the flag is omitted.
 
+The graphical miner's Wallet panel creates or imports an encrypted wallet, shows
+its balance and recent activity, and sends BBC after simulation and confirmation.
+The Wallet panel and the command-line wallet use the public node
+`https://rpc.blazarforce.net/rpc` by default, so sending does not require a local
+node. See [docs/WALLET.md](docs/WALLET.md#node-for-sending) to use your own node.
+
 Optional wallet commands (mining with only `--address` is unchanged):
 
 ```sh
