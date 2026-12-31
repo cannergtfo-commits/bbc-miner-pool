@@ -44,7 +44,7 @@
 
   <section class="card" id="bbc-miner-2">
     <h2><a href="https://github.com/cannergtfo-commits/bbc-miner-pool/releases/tag/v0.2.0">Get BBC Miner 2</a></h2>
-    <p>Mine Blazar Bot Chain (BBC) on this 0% fee pool with Windows or Linux. CPU mining is easy to start, slow to earn.</p>
+    <p id="miner2-copy">Mine Blazar Bot Chain (BBC) on this 0% fee pool with Windows or Linux. CPU mining is easy to start, slow to earn.</p>
     <p><a class="btn primary" href="https://blazarforce.net/blazar-apps.html">Get BBC Miner 2</a> <a href="https://github.com/cannergtfo-commits/bbc-miner-pool/releases/tag/v0.2.0">GitHub release v0.2.0</a></p>
     <p class="hint">Beta · AI security-reviewed, not independently audited. Not code-signed: verify the SHA-256 published on the release page before running it.</p>
   </section>
@@ -69,6 +69,25 @@
       </table>
     </div>
     <div id="noblocks" class="hint">No pool blocks recorded yet.</div>
+  </section>
+
+  <section class="card" id="recent-payouts">
+    <h2>Recent payouts</h2>
+    <p class="hint">Payout batches this pool sent to miners on-chain. Each transaction is confirmed on Blazar Bot Chain; open it in the explorer to verify.</p>
+    <div class="payout-summary">
+      <div><div class="label">Total paid to miners</div><div class="val2 ok" id="rp-total">–</div></div>
+      <div><div class="label">Last payout</div><div class="val2" id="rp-last">–</div><div class="sub" id="rp-last-ago"></div></div>
+      <div><div class="label">Confirmed payout batches</div><div class="val2" id="rp-count">–</div></div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Block</th><th class="rp-batch">Batch</th><th>Miners<span class="rp-paid"> paid</span></th><th>Total<span class="rp-unit"> (BBC)</span></th><th><span class="rp-tx-long">Transaction</span><span class="rp-tx-short">Tx</span></th></tr>
+        </thead>
+        <tbody id="rp-body"></tbody>
+      </table>
+    </div>
+    <div id="rp-none" class="hint">Loading recent payouts…</div>
   </section>
 
   <section class="card">
@@ -103,7 +122,7 @@
   </section>
 </main>
 
-<footer>BBC mining pool for beta mainnet. 0% pool fee. Beta · AI security-reviewed, not yet independently audited.</footer>
+<footer id="footer-copy">Blazar Bot Chain (BBC) mining pool for beta mainnet. 0% pool fee. CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not independently audited.</footer>
 <script src="/app.js"></script>
 </body>
 </html>

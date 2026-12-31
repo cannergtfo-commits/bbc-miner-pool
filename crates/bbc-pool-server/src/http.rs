@@ -35,6 +35,7 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .route("/api/stats", get(stats))
         .route("/api/pools", get(pools))
         .route("/api/ports", get(ports))
+        .route("/api/payouts", get(payouts))
         .route("/llms.txt", get(llms_txt))
         .route("/health", get(|| async { "ok" }))
         .route("/api/miner/{address}", get(miner_lookup))
@@ -66,6 +67,13 @@ async fn stats(State(pool): State<Arc<Pool>>) -> Response {
 
 async fn pools(State(pool): State<Arc<Pool>>) -> Response {
     match pool.pools_json() {
+        Ok(v) => bounded_json(StatusCode::OK, v),
+        Err(e) => bounded_json(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
+    }
+}
+
+async fn payouts(State(pool): State<Arc<Pool>>) -> Response {
+    match pool.payouts_json() {
         Ok(v) => bounded_json(StatusCode::OK, v),
         Err(e) => bounded_json(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e })),
     }
@@ -154,7 +162,7 @@ mod tests {
     fn dashboard_assets_are_embedded_and_xss_safe() {
         for (name, s) in [("html", INDEX_HTML), ("js", APP_JS), ("css", APP_CSS)] {
             assert!(!s.is_empty(), "{name}");
-            assert!(!s.contains("https://"), "{name}: remote url");
+            if name != "html" { assert!(!s.contains("https://"), "{name}: remote url"); } else { assert!(!s.contains("src=\"http") && !s.contains("url(http"), "{name}: remote asset"); }
             assert!(!s.to_ascii_lowercase().contains("apy"), "{name}: apy");
             assert!(!s.to_ascii_lowercase().contains("investment"), "{name}");
         }

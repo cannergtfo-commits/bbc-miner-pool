@@ -63,6 +63,12 @@ const MAX_SUBMITS_PER_MIN: usize = 180;
 const HARD_SUBMITS_PER_MIN: usize = 360;
 /// Hashrate averaging window for `/stats` and per-miner lookup.
 const HASHRATE_WINDOW_SECS: u64 = 300;
+/// Recent payout batches listed by `GET /api/payouts`.
+const RECENT_PAYOUTS_LIMIT: u64 = 20;
+/// How long the public recent-payouts response is cached.
+const PAYOUTS_CACHE_SECS: u64 = 30;
+/// Max new `bbc_getTransaction` height lookups per cache refresh.
+const PAYOUT_HEIGHT_LOOKUPS_PER_REFRESH: usize = 25;
 
 /// Submitted share fields from `mining.submit`.
 struct ShareSubmit<'a> {
@@ -121,6 +127,10 @@ pub struct Pool {
     prefixes: Mutex<u32>,
     seen: Mutex<HashSet<(String, u64)>>,
     limiter: Arc<ConnLimiter>,
+    /// Cached public recent-payouts response.
+    payouts_cache: Mutex<Option<(Instant, Value)>>,
+    /// Confirmed payout txid -> inclusion block height (immutable once known).
+    payout_heights: Mutex<HashMap<String, u64>>,
 }
 
 impl Pool {
@@ -145,6 +155,8 @@ impl Pool {
             prefixes: Mutex::new(0),
             seen: Mutex::new(HashSet::new()),
             limiter,
+            payouts_cache: Mutex::new(None),
+            payout_heights: Mutex::new(HashMap::new()),
         })
     }
 
@@ -316,7 +328,77 @@ impl Pool {
         }))
     }
 
-    /// Advertised GPU / high-hashrate Stratum endpoint.
+    /// Public recent payout batches (`GET /api/payouts`).
+    ///
+    /// Served from a short cache so page views do not hit SQLite or the node
+    /// repeatedly. Inclusion heights come from `bbc_getTransaction` and are
+    /// looked up once per txid, then remembered; at most
+    /// `PAYOUT_HEIGHT_LOOKUPS_PER_REFRESH` new lookups run per refresh.
+    pub fn payouts_json(&self) -> Result<Value, String> {
+        let mut cache = self
+            .payouts_cache
+            .lock()
+            .map_err(|_| "payouts cache lock".to_string())?;
+        if let Some((at, v)) = cache.as_ref()
+            && at.elapsed() < Duration::from_secs(PAYOUTS_CACHE_SECS)
+        {
+            return Ok(v.clone());
+        }
+        let batches = self.store.recent_confirmed_payouts(RECENT_PAYOUTS_LIMIT)?;
+        let confirmed = self.store.confirmed_payout_count()?;
+        let total_paid = self.store.total_paid_base_units()?;
+        let mut heights = self
+            .payout_heights
+            .lock()
+            .map_err(|_| "payout heights lock".to_string())?;
+        let mut lookups = 0usize;
+        let mut rows = Vec::with_capacity(batches.len());
+        for b in &batches {
+            let mut block: Option<u64> = None;
+            if let Some(txid) = b.txid.as_deref() {
+                if let Some(h) = heights.get(txid) {
+                    block = Some(*h);
+                } else if lookups < PAYOUT_HEIGHT_LOOKUPS_PER_REFRESH {
+                    lookups += 1;
+                    if let Ok(tx) = self.rpc.get_transaction(txid)
+                        && let Some(h) = tx.get("height").and_then(Value::as_u64)
+                    {
+                        heights.insert(txid.to_string(), h);
+                        block = Some(h);
+                    }
+                }
+            }
+            rows.push(json!({
+                "batch_id": b.batch_id,
+                "time": b.created_at,
+                "block": block,
+                "txid": b.txid,
+                "miners": b.miners,
+                "total": b.total,
+            }));
+        }
+        // Bound the height map: only recent txids matter.
+        if heights.len() > 512 {
+            let keep: HashSet<&str> = batches.iter().filter_map(|b| b.txid.as_deref()).collect();
+            heights.retain(|k, _| keep.contains(k.as_str()));
+        }
+        let last_time = batches.first().map(|b| b.created_at);
+        let v = json!({
+            "payouts": rows,
+            "count": batches.len(),
+            "confirmed_batches": confirmed,
+            "total_paid": total_paid.to_string(),
+            "last_payout_time": last_time,
+            "payout_contract": self.cfg.payout_contract,
+            "explorer_url": self.cfg.explorer_url,
+            "generated_at": Self::now(),
+            "cache_seconds": PAYOUTS_CACHE_SECS,
+        });
+        *cache = Some((Instant::now(), v.clone()));
+        Ok(v)
+    }
+
+
     pub fn gpu_endpoint(&self) -> String {
         advertised_endpoint(
             &self.cfg.public_host,
