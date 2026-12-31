@@ -1424,6 +1424,16 @@ fn fees_from(est: &Value) -> Result<(u128, u128), String> {
     Ok((max_fee, tip))
 }
 
+/// Gas limit signed into every payout transaction.
+///
+/// The node refuses bbc_simulate for any transaction whose gas_limit is above
+/// rpc_simulate_gas_cap (default 5,000,000, GasAboveSimulateCap), and the pool
+/// simulates each payout before signing it, so this must stay at or below that cap.
+/// Measured on the real bbc-vm: a distribute call costs about 66k gas for one
+/// recipient plus about 10k per extra recipient, so 5,000,000 covers roughly 440
+/// recipients per batch. Larger batches would run out of gas and be refunded.
+pub const PAYOUT_GAS_LIMIT: u64 = 5_000_000;
+
 struct BuiltPayout {
     hex_tx: String,
     txid: String,
@@ -1499,7 +1509,7 @@ fn build_payout_tx(
             .ok_or("account.next_nonce")?,
     };
     let include_pk = acct.get("key_scheme").map(Value::is_null).unwrap_or(true);
-    let gas_limit = 20_000_000u64;
+    let gas_limit = PAYOUT_GAS_LIMIT;
     let est = pool
         .rpc
         .estimate_fee(Some(gas_limit), None)
@@ -1900,6 +1910,14 @@ mod tests {
     use bbc_crypto::Address;
     use bbc_pool_protocol::difficulty::share_target;
     use std::io::{Read, Write};
+
+    #[test]
+    fn payout_gas_limit_within_node_simulate_cap() {
+        // Default node rpc_simulate_gas_cap.
+        const { assert!(PAYOUT_GAS_LIMIT <= 5_000_000) };
+        // Headroom for the batches seen so far (a handful of recipients, < 300k gas).
+        const { assert!(PAYOUT_GAS_LIMIT >= 1_000_000) };
+    }
 
     #[test]
     fn authorize_rejects_zero_and_contract() {
