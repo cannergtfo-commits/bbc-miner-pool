@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BBC Pool</title>
+<title>{{POOL_NAME}}</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
 </head>
@@ -11,7 +11,7 @@
 <header class="top">
   <div class="brand">
     <img src="/favicon.svg" alt="" width="34" height="34">
-    <div><b id="pool-name">BBC Pool</b><small id="pool-tagline">Blazar Bot Chain</small></div>
+    <div><b id="pool-name">{{POOL_NAME}}</b><small id="pool-tagline">{{POOL_TAGLINE}}</small></div>
   </div>
   <div class="top-right">
     <span id="netpill" class="pill">beta mainnet</span>
@@ -30,29 +30,29 @@
     </div>
     <div class="hero-right connect">
       <div class="connect-port" id="gpu-port">
-        <div class="label">GPU / High Hashrate (Port 3333)</div>
-        <code id="endpoint">pool.blazarforce.net:3333</code>
-        <div class="hint">Quick connect: <span id="quick">bbc-pool-miner --pool pool.blazarforce.net:3333 --address bbc1… --backend opencl --device 0</span></div>
+        <div class="label" id="gpu-label">GPU / High Hashrate (Port {{GPU_PORT}})</div>
+        <code id="endpoint">{{GPU_ENDPOINT}}</code>
+        <div class="hint">Quick connect: <span id="quick">bbc-pool-miner --pool {{GPU_ENDPOINT}} --address bbc1… --backend opencl --device 0</span></div>
       </div>
-      <div class="connect-port" id="cpu-port">
-        <div class="label">CPU / AI Agents (Port 3334)</div>
-        <code id="cpu-endpoint">pool.blazarforce.net:3334</code>
-        <div class="hint">CPU / agent connect: <span id="cpu-quick">bbc-pool-miner --pool pool.blazarforce.net:3334 --address bbc1… --backend cpu</span></div>
+      <div class="connect-port{{CPU_HIDDEN}}" id="cpu-port">
+        <div class="label" id="cpu-label">CPU / AI Agents (Port {{CPU_PORT}})</div>
+        <code id="cpu-endpoint">{{CPU_ENDPOINT}}</code>
+        <div class="hint">CPU / agent connect: <span id="cpu-quick">bbc-pool-miner --pool {{CPU_ENDPOINT}} --address bbc1… --backend cpu</span></div>
       </div>
     </div>
   </section>
 
   <section class="card" id="bbc-miner-2">
     <h2><a href="https://github.com/cannergtfo-commits/bbc-miner-pool/releases/tag/v0.2.0">Get BBC Miner 2</a></h2>
-    <p id="miner2-copy">Mine Blazar Bot Chain (BBC) on this 0% fee pool with Windows or Linux. CPU mining is easy to start, slow to earn.</p>
+    <p id="miner2-copy">{{MINER2_COPY}}</p>
     <p><a class="btn primary" href="https://blazarforce.net/blazar-apps.html">Get BBC Miner 2</a> <a href="https://github.com/cannergtfo-commits/bbc-miner-pool/releases/tag/v0.2.0">GitHub release v0.2.0</a></p>
-    <p class="hint">Beta · AI security-reviewed, not independently audited. Not code-signed: verify the SHA-256 published on the release page before running it.</p>
+    <p class="hint">Beta · AI security-reviewed, not yet independently audited. Not code-signed: verify the SHA-256 published on the release page before running it.</p>
   </section>
 
   <section class="grid stats">
     <div class="card stat"><div class="label">Active workers</div><div class="val" id="s-workers">–</div></div>
     <div class="card stat"><div class="label">Block height</div><div class="val" id="s-height">–</div></div>
-    <div class="card stat"><div class="label">Pool fee</div><div class="val ok" id="s-fee">0%</div></div>
+    <div class="card stat"><div class="label">Pool fee</div><div class="val ok" id="s-fee">{{FEE_PERCENT}}%</div></div>
     <div class="card stat"><div class="label">Payout threshold</div><div class="val compact" id="s-threshold">–</div><div class="sub" id="s-threshold-sub">BBC</div></div>
     <div class="card stat"><div class="label">Maturity</div><div class="val" id="s-maturity">120</div><div class="sub">blocks</div></div>
     <div class="card stat"><div class="label">Shares</div><div class="val" id="s-shares">–</div></div>
@@ -122,7 +122,8 @@
   </section>
 </main>
 
-<footer id="footer-copy">Blazar Bot Chain (BBC) mining pool for beta mainnet. 0% pool fee. CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not independently audited.</footer>
+<footer id="footer-copy">{{FOOTER_COPY}}</footer>
+<div class="other-pool" id="other-pool">{{OTHER_POOL_HTML}}</div>
 <script src="/app.js"></script>
 </body>
 </html>

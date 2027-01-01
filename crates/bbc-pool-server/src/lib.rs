@@ -398,6 +398,73 @@ impl Pool {
         Ok(v)
     }
 
+    /// Minimal HTML text/attribute escaping for config values placed in the dashboard.
+    fn html_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Dashboard HTML with this instance's fee, name, Stratum endpoints and
+    /// the link to the other BBC pool filled in from config, so the page is
+    /// correct before (or without) JavaScript.
+    pub fn dashboard_html(&self, template: &str) -> String {
+        let fee_pct = fee::fee_percent_string(self.cfg.pool_fee_bps);
+        let miner2_copy = if self.cfg.pool_fee_bps > 0 {
+            format!(
+                "Mine Blazar Bot Chain (BBC) on this {fee_pct}% fee pool (the {fee_pct}% fee stays on the pool payout wallet to cover payout gas) with Windows or Linux. CPU mining is easy to start, slow to earn."
+            )
+        } else {
+            "Mine Blazar Bot Chain (BBC) on this 0% fee pool with Windows or Linux. CPU mining is easy to start, slow to earn.".to_string()
+        };
+        let footer_copy = if self.cfg.pool_fee_bps > 0 {
+            format!(
+                "Blazar Bot Chain (BBC) mining pool for beta mainnet. {fee_pct}% pool fee (covers payout gas). CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not yet independently audited."
+            )
+        } else {
+            "Blazar Bot Chain (BBC) mining pool for beta mainnet. 0% pool fee. CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not yet independently audited.".to_string()
+        };
+        let gpu = self.gpu_endpoint();
+        let gpu_port = port_number(&gpu, DEFAULT_GPU_PORT).to_string();
+        let cpu = self.cpu_endpoint();
+        let (cpu_endpoint, cpu_port, cpu_hidden) = match &cpu {
+            Some(c) => (c.clone(), port_number(c, DEFAULT_CPU_PORT).to_string(), ""),
+            None => (String::new(), String::new(), " hidden"),
+        };
+        let host = self.cfg.public_host.trim().to_ascii_lowercase();
+        let other_pool = if host.starts_with("pool2.") || self.cfg.pool_name.trim() == "BBC Pool 2"
+        {
+            r#"Also: <a href="https://pool.blazarforce.net">Pool #1 · 0% fee</a>"#
+        } else {
+            r#"Also: <a href="https://pool2.blazarforce.net">Pool #2 · 0.1% fee</a>"#
+        };
+        let tagline = if self.cfg.pool_tagline.trim().is_empty() {
+            "Blazar Bot Chain (BBC)".to_string()
+        } else {
+            self.cfg.pool_tagline.clone()
+        };
+        template
+            .replace("{{POOL_NAME}}", &Self::html_escape(&self.cfg.pool_name))
+            .replace("{{POOL_TAGLINE}}", &Self::html_escape(&tagline))
+            .replace("{{GPU_PORT}}", &gpu_port)
+            .replace("{{GPU_ENDPOINT}}", &Self::html_escape(&gpu))
+            .replace("{{CPU_PORT}}", &cpu_port)
+            .replace("{{CPU_ENDPOINT}}", &Self::html_escape(&cpu_endpoint))
+            .replace("{{CPU_HIDDEN}}", cpu_hidden)
+            .replace("{{FEE_PERCENT}}", &fee_pct)
+            .replace("{{MINER2_COPY}}", &Self::html_escape(&miner2_copy))
+            .replace("{{FOOTER_COPY}}", &Self::html_escape(&footer_copy))
+            .replace("{{OTHER_POOL_HTML}}", other_pool)
+    }
 
     pub fn gpu_endpoint(&self) -> String {
         advertised_endpoint(

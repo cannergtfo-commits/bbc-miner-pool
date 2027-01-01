@@ -62,8 +62,8 @@
     const footerCopy = $('footer-copy');
     if (footerCopy) {
       footerCopy.textContent = Number(feeVal) > 0
-        ? ('Blazar Bot Chain (BBC) mining pool for beta mainnet. ' + feeStr + ' pool fee (covers payout gas). CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not independently audited.')
-        : 'Blazar Bot Chain (BBC) mining pool for beta mainnet. 0% pool fee. CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not independently audited.';
+        ? ('Blazar Bot Chain (BBC) mining pool for beta mainnet. ' + feeStr + ' pool fee (covers payout gas). CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not yet independently audited.')
+        : 'Blazar Bot Chain (BBC) mining pool for beta mainnet. 0% pool fee. CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not yet independently audited.';
     }
     if (st.pool_name) {
       const name = $('pool-name');
@@ -238,7 +238,7 @@
       tr.appendChild(tx);
       body.appendChild(tr);
     });
-    $('rp-none').textContent = 'No confirmed payouts yet.';
+    $('rp-none').textContent = 'No payouts yet.';
     $('rp-none').classList.toggle('hidden', list.length > 0);
   }
 

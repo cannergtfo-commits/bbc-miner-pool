@@ -42,8 +42,8 @@ pub fn router(pool: Arc<Pool>) -> Router {
         .with_state(pool)
 }
 
-async fn dashboard() -> Response {
-    asset("text/html; charset=utf-8", INDEX_HTML)
+async fn dashboard(State(pool): State<Arc<Pool>>) -> Response {
+    asset("text/html; charset=utf-8", pool.dashboard_html(INDEX_HTML))
 }
 
 async fn app_js() -> Response {
@@ -162,18 +162,26 @@ mod tests {
     fn dashboard_assets_are_embedded_and_xss_safe() {
         for (name, s) in [("html", INDEX_HTML), ("js", APP_JS), ("css", APP_CSS)] {
             assert!(!s.is_empty(), "{name}");
-            if name != "html" { assert!(!s.contains("https://"), "{name}: remote url"); } else { assert!(!s.contains("src=\"http") && !s.contains("url(http"), "{name}: remote asset"); }
+            if name != "html" {
+                assert!(!s.contains("https://"), "{name}: remote url");
+            } else {
+                assert!(
+                    !s.contains("src=\"http") && !s.contains("url(http"),
+                    "{name}: remote asset"
+                );
+            }
             assert!(!s.to_ascii_lowercase().contains("apy"), "{name}: apy");
             assert!(!s.to_ascii_lowercase().contains("investment"), "{name}");
         }
         assert!(!INDEX_HTML.contains("<script>") && !INDEX_HTML.contains(" style="));
         assert!(!APP_JS.contains("innerHTML") && !APP_JS.contains("eval("));
         assert!(INDEX_HTML.contains(STATUS_BADGE));
-        assert!(INDEX_HTML.contains("pool.blazarforce.net:3333"));
-        assert!(INDEX_HTML.contains("pool.blazarforce.net:3334"));
+        assert!(INDEX_HTML.contains("{{GPU_ENDPOINT}}"));
+        assert!(INDEX_HTML.contains("{{CPU_ENDPOINT}}"));
+        assert!(INDEX_HTML.contains("{{OTHER_POOL_HTML}}"));
         assert!(INDEX_HTML.contains("CPU / AI Agents"));
         assert!(INDEX_HTML.contains("GPU / High Hashrate"));
-        assert!(INDEX_HTML.contains("0%"));
+        assert!(INDEX_HTML.contains("{{FEE_PERCENT}}%"));
         assert!(!APP_JS.to_ascii_lowercase().contains("price"));
     }
 }
