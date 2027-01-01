@@ -167,6 +167,7 @@
     $('connhint').textContent = m.status || 'Idle';
 
     if (document.activeElement !== $('pool')) $('pool').value = s.pool || DEFAULT_POOL;
+    renderPoolPick(s, running);
     if (document.activeElement !== $('address')) $('address').value = s.address || '';
     if (document.activeElement !== $('worker')) $('worker').value = s.worker || 'rig1';
     if (document.activeElement !== $('tls')) $('tls').checked = !!s.tls;
@@ -320,6 +321,7 @@
   function collectSettings() {
     const body = {
       pool: $('pool').value,
+      pool_choice: pickedChoice(),
       tls: $('tls').checked,
       address: $('address').value,
       worker: $('worker').value,
@@ -351,6 +353,71 @@
     }
     act(() => api('/api/mine/stop', {}), 'starthint');
   });
+
+  const POOLS = {
+    pool1: { gpu: 'pool.blazarforce.net:3333', cpu: 'pool.blazarforce.net:3334' },
+    pool2: { gpu: 'pool2.blazarforce.net:3335', cpu: 'pool2.blazarforce.net:3336' }
+  };
+  function choiceForPool(pool) {
+    const p = String(pool || '').trim().toLowerCase().replace(/^stratum\+(tcp|ssl):\/\//, '').replace(/\/+$/, '');
+    if (p === POOLS.pool1.gpu || p === POOLS.pool1.cpu) return 'pool1';
+    if (p === POOLS.pool2.gpu || p === POOLS.pool2.cpu) return 'pool2';
+    return 'custom';
+  }
+  function pickedChoice() {
+    const c = document.querySelector('input[name="poolchoice"]:checked');
+    return c ? c.value : 'pool1';
+  }
+  function renderPoolPick(s, running) {
+    const choice = s.pool_choice || choiceForPool(s.pool);
+    document.querySelectorAll('input[name="poolchoice"]').forEach((r) => {
+      if (!poolPickBusy) r.checked = r.value === choice;
+      r.disabled = running;
+    });
+    const poolInput = $('pool');
+    poolInput.readOnly = choice !== 'custom';
+  }
+  let poolPickBusy = false;
+  document.querySelectorAll('input[name="poolchoice"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      if (!r.checked) return;
+      const choice = r.value;
+      if (choice === 'custom') {
+        $('pool').readOnly = false;
+        act(() => api('/api/settings', { pool_choice: 'custom' }), 'seterr', () => { $('pool').focus(); });
+        return;
+      }
+      const gpu = hwTab !== 'cpu';
+      $('pool').value = gpu ? POOLS[choice].gpu : POOLS[choice].cpu;
+      act(() => api('/api/settings', { pool_choice: choice }), 'seterr');
+    });
+  });
+  $('pool').addEventListener('input', () => {
+    const choice = choiceForPool($('pool').value);
+    document.querySelectorAll('input[name="poolchoice"]').forEach((r) => { r.checked = r.value === choice; });
+  });
+
+  const fmtPoolRate = (h) => {
+    h = Number(h) || 0;
+    const u = ['H/s', 'kH/s', 'MH/s', 'GH/s'];
+    let i = 0;
+    while (h >= 1000 && i < u.length - 1) { h /= 1000; i++; }
+    return (i === 0 ? Math.round(h).toString() : h.toFixed(h >= 100 ? 0 : 1)) + ' ' + u[i];
+  };
+  async function loadPoolDirectory() {
+    try {
+      const j = await api('/api/pool-directory');
+      ['pool1', 'pool2'].forEach((k) => {
+        const e = $(k + '-live');
+        const d = j && j[k];
+        if (!e) return;
+        if (!d || d.error) { e.textContent = ''; return; }
+        const n = Number(d.miners) || 0;
+        e.textContent = n + (n === 1 ? ' miner' : ' miners') + ' · ' + fmtPoolRate(d.hashrate);
+      });
+    } catch (e) { /* live pool stats are optional */ }
+  }
+
   $('applybtn').addEventListener('click', () => act(() => api('/api/settings', collectSettings()), 'seterr'));
   $('threads').addEventListener('input', () => {
     $('threadsval').textContent = $('threads').value + ' of ' + (S ? S.cpu_cores : '') + ' threads';
@@ -710,5 +777,7 @@
     await tick();
     walletStatus().catch((e) => wErr('w-err', e.message));
     setInterval(tick, 1000);
+    loadPoolDirectory();
+    setInterval(loadPoolDirectory, 60000);
   })();
 })();

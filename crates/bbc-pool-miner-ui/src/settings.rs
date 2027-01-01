@@ -10,6 +10,17 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+/// Pool picker value for Pool #1 (0% fee).
+pub const POOL1: &str = "pool1";
+/// Pool picker value for Pool #2 (0.1% fee).
+pub const POOL2: &str = "pool2";
+/// Pool picker value for any other pool address.
+pub const CUSTOM: &str = "custom";
+/// Pool #2 GPU / high-hashrate Stratum endpoint.
+pub const POOL2_GPU: &str = "pool2.blazarforce.net:3335";
+/// Pool #2 CPU / AI-agent Stratum endpoint.
+pub const POOL2_CPU: &str = "pool2.blazarforce.net:3336";
+
 /// Maximum CPU threads.
 pub const MAX_THREADS: usize = 256;
 
@@ -19,6 +30,10 @@ pub const MAX_THREADS: usize = 256;
 pub struct Settings {
     /// Pool host:port.
     pub pool: String,
+    /// Pool picker choice: `pool1`, `pool2` or `custom`. Empty in files saved
+    /// before the picker existed; then it is inferred from `pool`.
+    #[serde(default)]
+    pub pool_choice: String,
     /// TLS toggle.
     pub tls: bool,
     /// Optional CA PEM path.
@@ -43,6 +58,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             pool: DEFAULT_POOL.into(),
+            pool_choice: POOL1.into(),
             tls: false,
             tls_ca: None,
             address: String::new(),
@@ -82,6 +98,60 @@ impl Settings {
     }
 }
 
+/// True when the backend mines on a GPU (OpenCL or CUDA), which uses the
+/// high-hashrate Stratum port. CPU uses the low-difficulty port.
+pub fn backend_is_gpu(backend: &str) -> bool {
+    backend != "cpu"
+}
+
+/// Stratum endpoint of a known pool for the given backend.
+pub fn known_pool_endpoint(choice: &str, backend: &str) -> Option<&'static str> {
+    match (choice, backend_is_gpu(backend)) {
+        (POOL1, true) => Some(DEFAULT_POOL),
+        (POOL1, false) => Some(DEFAULT_CPU_POOL),
+        (POOL2, true) => Some(POOL2_GPU),
+        (POOL2, false) => Some(POOL2_CPU),
+        _ => None,
+    }
+}
+
+fn normalize_pool(pool: &str) -> String {
+    let p = pool.trim().to_ascii_lowercase();
+    let p = p
+        .strip_prefix("stratum+tcp://")
+        .or_else(|| p.strip_prefix("stratum+ssl://"))
+        .unwrap_or(&p);
+    p.trim_end_matches('/').to_string()
+}
+
+/// Which picker entry a saved pool address belongs to.
+pub fn choice_for_pool(pool: &str) -> &'static str {
+    let p = normalize_pool(pool);
+    if p == DEFAULT_POOL || p == DEFAULT_CPU_POOL {
+        POOL1
+    } else if p == POOL2_GPU || p == POOL2_CPU {
+        POOL2
+    } else {
+        CUSTOM
+    }
+}
+
+impl Settings {
+    /// Fill in or correct `pool_choice`.
+    ///
+    /// Files saved before the picker existed have no `pool_choice`; they map to
+    /// Pool #1, Pool #2 or Custom from the saved pool address. A saved choice is
+    /// kept when it still matches the saved address.
+    fn reconcile_pool_choice(&mut self) {
+        let inferred = choice_for_pool(&self.pool);
+        match self.pool_choice.as_str() {
+            POOL1 | POOL2 if self.pool_choice == inferred => {}
+            CUSTOM => {}
+            _ => self.pool_choice = inferred.to_string(),
+        }
+    }
+}
+
 /// Load settings.
 ///
 /// A missing `settings.json` is a first launch: the pool is
@@ -109,6 +179,7 @@ impl Settings {
     fn sanitized(mut self) -> Self {
         self.gpu_usage = clamp_usage(u32::from(self.gpu_usage));
         self.cpu_usage = clamp_usage(u32::from(self.cpu_usage));
+        self.reconcile_pool_choice();
         self
     }
 }
@@ -121,6 +192,7 @@ fn fresh_settings(opencl_gpu: bool) -> Settings {
         } else {
             DEFAULT_CPU_POOL.into()
         },
+        pool_choice: POOL1.into(),
         backend: if opencl_gpu {
             "opencl".into()
         } else {
@@ -225,9 +297,13 @@ pub fn default_data_dir() -> Option<PathBuf> {
 
 /// Apply a partial settings update.
 pub fn apply_patch(cur: &mut Settings, patch: &SettingsPatch) -> Result<(), String> {
+    let choice = match patch.pool_choice.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(c @ (POOL1 | POOL2 | CUSTOM)) => Some(c.to_string()),
+        Some(_) => return Err("pool choice must be pool1, pool2 or custom".into()),
+    };
     if let Some(pool) = &patch.pool {
         bbc_pool_miner::engine::validate_pool_addr(pool)?;
-        cur.pool = pool.trim().to_string();
     }
     if let Some(tls) = patch.tls {
         cur.tls = tls;
@@ -254,6 +330,34 @@ pub fn apply_patch(cur: &mut Settings, patch: &SettingsPatch) -> Result<(), Stri
         }
         cur.threads = threads;
     }
+    // Pool picker. A known pool sets the host and the port for the backend;
+    // Custom keeps whatever pool address is saved or sent.
+    let backend_changed = patch.backend.is_some();
+    match choice.as_deref() {
+        Some(c @ (POOL1 | POOL2)) => {
+            cur.pool_choice = c.to_string();
+            if let Some(endpoint) = known_pool_endpoint(c, &cur.backend) {
+                cur.pool = endpoint.to_string();
+            }
+        }
+        Some(_) => {
+            cur.pool_choice = CUSTOM.to_string();
+            if let Some(pool) = &patch.pool {
+                cur.pool = pool.trim().to_string();
+            }
+        }
+        None => {
+            if let Some(pool) = &patch.pool {
+                cur.pool = pool.trim().to_string();
+                cur.pool_choice = choice_for_pool(&cur.pool).to_string();
+            } else if backend_changed && matches!(cur.pool_choice.as_str(), POOL1 | POOL2) {
+                // Switching GPU <-> CPU moves a known pool to its matching port.
+                if let Some(endpoint) = known_pool_endpoint(&cur.pool_choice, &cur.backend) {
+                    cur.pool = endpoint.to_string();
+                }
+            }
+        }
+    }
     if let Some(device) = patch.device {
         if device > 63 {
             return Err("device index is too large".into());
@@ -274,6 +378,7 @@ pub fn patch_is_live_usage(patch: &SettingsPatch) -> bool {
     let usage = patch.gpu_usage.is_some() || patch.cpu_usage.is_some();
     usage
         && patch.pool.is_none()
+        && patch.pool_choice.is_none()
         && patch.tls.is_none()
         && patch.address.is_none()
         && patch.worker.is_none()
@@ -288,6 +393,8 @@ pub fn patch_is_live_usage(patch: &SettingsPatch) -> bool {
 pub struct SettingsPatch {
     /// Pool host:port.
     pub pool: Option<String>,
+    /// Pool picker choice: `pool1`, `pool2` or `custom`.
+    pub pool_choice: Option<String>,
     /// TLS toggle.
     pub tls: Option<bool>,
     /// Payout address.
@@ -494,5 +601,144 @@ mod tests {
             PathBuf::from("/home/miner/.local/share/bbc-pool-miner")
         );
         assert!(data_dir_from_env(&env(&[]), false).is_none());
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bbc-pool-pick-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn old_settings_without_pool_choice_map_to_the_right_pool() {
+        let d = tmp("old");
+        for (pool, want) in [
+            ("pool.blazarforce.net:3333", POOL1),
+            ("pool.blazarforce.net:3334", POOL1),
+            ("pool2.blazarforce.net:3335", POOL2),
+            ("pool2.blazarforce.net:3336", POOL2),
+            ("POOL2.blazarforce.net:3335", POOL2),
+            ("127.0.0.1:3333", CUSTOM),
+            ("mine.example.org:4444", CUSTOM),
+        ] {
+            let path = d.join("settings.json");
+            std::fs::write(
+                &path,
+                format!(r#"{{"pool":"{pool}","backend":"opencl","address":""}}"#),
+            )
+            .unwrap();
+            let s = load_with_opencl(&path, true);
+            assert_eq!(s.pool, pool, "{pool}");
+            assert_eq!(s.pool_choice, want, "{pool}");
+        }
+    }
+
+    #[test]
+    fn picker_sets_host_and_backend_port_and_persists() {
+        let mut s = fresh_settings(true);
+        assert_eq!(s.pool_choice, POOL1);
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                pool_choice: Some(POOL2.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.pool, POOL2_GPU);
+        // GPU -> CPU moves Pool #2 to its CPU port.
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                backend: Some("cpu".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.pool, POOL2_CPU);
+        assert_eq!(s.pool_choice, POOL2);
+        // CPU -> GPU back to the GPU port.
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                backend: Some("opencl".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.pool, POOL2_GPU);
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                pool_choice: Some(POOL1.into()),
+                backend: Some("cpu".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.pool, DEFAULT_CPU_POOL);
+        // Custom keeps the typed address across backend changes.
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                pool_choice: Some(CUSTOM.into()),
+                pool: Some("mine.example.org:4444".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                backend: Some("opencl".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.pool, "mine.example.org:4444");
+        assert_eq!(s.pool_choice, CUSTOM);
+        assert!(
+            apply_patch(
+                &mut s,
+                &SettingsPatch {
+                    pool_choice: Some("pool3".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let d = tmp("persist");
+        let path = d.join("settings.json");
+        s.pool_choice = POOL2.into();
+        s.pool = POOL2_GPU.into();
+        save(&path, &s).unwrap();
+        let back = load_with_opencl(&path, true);
+        assert_eq!(back.pool_choice, POOL2);
+        assert_eq!(back.pool, POOL2_GPU);
+    }
+
+    #[test]
+    fn typing_a_pool_address_updates_the_choice() {
+        let mut s = fresh_settings(false);
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                pool: Some(POOL2_CPU.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.pool_choice, POOL2);
+        apply_patch(
+            &mut s,
+            &SettingsPatch {
+                pool: Some("other.example:3333".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.pool_choice, CUSTOM);
     }
 }

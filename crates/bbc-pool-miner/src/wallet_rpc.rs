@@ -64,6 +64,13 @@ pub fn throttle() {
 
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 
+/// Throttled HTTPS GET of a public JSON endpoint (at least 150 ms after the previous
+/// network call). Returns the HTTP status and body.
+pub fn public_https_get(base: &str, path: &str) -> Result<(u16, String), String> {
+    throttle();
+    https_get(base, path)
+}
+
 /// Minimal HTTPS GET returning the response body for status 200, or the status for 404.
 fn https_get(base: &str, path: &str) -> Result<(u16, String), String> {
     let host = base

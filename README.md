@@ -4,14 +4,15 @@
 
 - Blazar Bot Chain (BBC) site: [https://bbc.blazarforce.net](https://bbc.blazarforce.net)
 - Whitepaper v0.2: [https://bbc.blazarforce.net/whitepaper/BBC-Whitepaper-v0.2.pdf](https://bbc.blazarforce.net/whitepaper/BBC-Whitepaper-v0.2.pdf)
-- 0% fee PPLNS mining pool: [https://pool.blazarforce.net/](https://pool.blazarforce.net/)
+- Pool #1, 0% fee PPLNS mining pool: [https://pool.blazarforce.net/](https://pool.blazarforce.net/)
+- Pool #2, 0.1% fee PPLNS mining pool: [https://pool2.blazarforce.net/](https://pool2.blazarforce.net/)
 - Block explorer: [https://explorer.blazarforce.net/](https://explorer.blazarforce.net/)
 
 Beta · AI security-reviewed, not independently audited.
 
 ## BBC Miner 2
 
-BBC Miner 2 v0.2.0 is the new pool miner for Blazar Bot Chain (BBC), available for Windows and Linux from the Blazar Bot Chain (BBC) team. It mines on [pool.blazarforce.net](https://pool.blazarforce.net/) with a 0% pool fee.
+BBC Miner 2 v0.2.0 is the new pool miner for Blazar Bot Chain (BBC), available for Windows and Linux from the Blazar Bot Chain (BBC) team. It mines on Blazar Bot Chain (BBC) Pool #1 ([pool.blazarforce.net](https://pool.blazarforce.net/), 0% pool fee) or Pool #2 ([pool2.blazarforce.net](https://pool2.blazarforce.net/), 0.1% pool fee). A pool picker in the miner lets you choose Pool #1, Pool #2 or a custom pool.
 
 - [BBC Miner 2 in Blazar Apps](https://blazarforce.net/blazar-apps.html) (first card)
 - [GitHub release v0.2.0](https://github.com/cannergtfo-commits/bbc-miner-pool/releases/tag/v0.2.0)
@@ -31,7 +32,7 @@ Beta · AI security-reviewed, not independently audited.
 
 ## Quickstart (Mine on BBC Mainnet — 0% Fee)
 
-No toolchain and no config file. A fresh install is already pointed at `pool.blazarforce.net:3333`.
+No toolchain and no config file. A fresh install is already pointed at `pool.blazarforce.net:3333`. In the **Pool** card, choose **Pool #1 · 0% fee (pool.blazarforce.net)**, **Pool #2 · 0.1% fee (pool2.blazarforce.net)** or **Custom**. The picker fills in the right port for your GPU or CPU backend and remembers your choice.
 
 1. Download `bbc-pool-miner-windows-x86_64.zip` or `bbc-pool-miner-linux-x86_64.tar.gz` from the [Latest Release](https://github.com/cannergtfo-commits/bbc-miner-pool/releases/latest).
 2. Unzip and run `start-pool-miner.bat` (Windows) or `./start-pool-miner.sh` (Linux) — it opens the **BBC Pool Miner** UI in your browser pre-configured for `pool.blazarforce.net:3333`.
@@ -86,12 +87,17 @@ Connect to the dedicated CPU / agent port instead:
 
 | | GPU / high hashrate | CPU / AI agents |
 |---|---|---|
-| Stratum | `pool.blazarforce.net:3333` | `pool.blazarforce.net:3334` |
+| Pool #1 (0% fee) | `pool.blazarforce.net:3333` | `pool.blazarforce.net:3334` |
+| Pool #2 (0.1% fee) | `pool2.blazarforce.net:3335` | `pool2.blazarforce.net:3336` |
 | Start difficulty | 65,536 | 1,024 |
 | Typical client | OpenCL GPU | `--backend cpu` |
 
 ```sh
 bbc-pool-miner --pool pool.blazarforce.net:3334 --address bbc1q... --backend cpu
+
+# Pool #2 (0.1% fee)
+bbc-pool-miner --pool pool2.blazarforce.net:3335 --address bbc1q... --backend opencl --device 0
+bbc-pool-miner --pool pool2.blazarforce.net:3336 --address bbc1q... --backend cpu
 ```
 
 Agents can discover the same endpoints without scraping HTML:

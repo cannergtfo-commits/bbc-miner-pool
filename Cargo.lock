@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bbc-crypto",
  "bbc-pool-protocol",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-miner"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bbc-crypto",
  "bbc-miner-gpu",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-miner-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "bbc-crypto",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pool-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "bbc-crypto",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "pool-payout"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bbc-contract-env",
  "bbc-contract-sdk 0.1.0-beta.1",

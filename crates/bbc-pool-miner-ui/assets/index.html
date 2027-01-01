@@ -56,10 +56,16 @@
   <section class="grid two">
     <div class="card">
       <h2>Pool</h2>
-      <div class="label">Pool address</div>
+      <div class="label">Choose a pool</div>
+      <div class="poolpick" id="poolpick" role="radiogroup" aria-label="Choose a pool">
+        <label class="poolopt"><input type="radio" name="poolchoice" value="pool1" checked><span class="poolopt-main"><b>Pool #1 · 0% fee</b><small>(pool.blazarforce.net)</small></span><span class="poolopt-live" id="pool1-live"></span></label>
+        <label class="poolopt"><input type="radio" name="poolchoice" value="pool2"><span class="poolopt-main"><b>Pool #2 · 0.1% fee</b><small>(pool2.blazarforce.net)</small></span><span class="poolopt-live" id="pool2-live"></span></label>
+        <label class="poolopt"><input type="radio" name="poolchoice" value="custom"><span class="poolopt-main"><b>Custom</b><small>any pool host:port</small></span></label>
+      </div>
+      <div class="label sp">Pool address</div>
       <input id="pool" type="text" spellcheck="false" autocomplete="off" value="pool.blazarforce.net:3333" placeholder="pool.blazarforce.net:3333">
       <label class="toggle"><input type="checkbox" id="tls"> Use TLS</label>
-      <div class="hint">GPU / high hashrate: pool.blazarforce.net:3333. CPU / AI agents: pool.blazarforce.net:3334 with the CPU backend. TLS uses the public certificate store unless a CA file is configured.</div>
+      <div class="hint" id="poolhint">Pool #1: GPU / high hashrate pool.blazarforce.net:3333, CPU / AI agents pool.blazarforce.net:3334. Pool #2: GPU pool2.blazarforce.net:3335, CPU pool2.blazarforce.net:3336. The port follows the GPU or CPU backend you pick. CPU mining is easy to start, slow to earn. TLS uses the public certificate store unless a CA file is configured.</div>
 
       <div class="label sp">Payout address</div>
       <input id="address" type="text" spellcheck="false" autocomplete="off" placeholder="bbc1…">

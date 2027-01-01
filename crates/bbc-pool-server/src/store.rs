@@ -1016,6 +1016,74 @@ impl Store {
         Ok(n as u64)
     }
 
+    /// Most recent confirmed payout batches, newest first (bounded by `limit`).
+    ///
+    /// Only batches whose on-chain payout confirmed are returned; refunded or
+    /// in-flight batches are skipped. Amounts are summed in base units.
+    pub fn recent_confirmed_payouts(&self, limit: u64) -> Result<Vec<PayoutBatchSummary>, String> {
+        let c = self.lock()?;
+        let mut stmt = c
+            .prepare(
+                "SELECT batch_id, txid, created_at FROM payout_batches
+                 WHERE status='confirmed' AND txid IS NOT NULL
+                 ORDER BY batch_id DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.min(100) as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut batches = Vec::new();
+        for row in rows {
+            let (batch_id, txid, created_at) = row.map_err(|e| e.to_string())?;
+            batches.push((batch_id, txid, created_at));
+        }
+        drop(stmt);
+        let mut items = c
+            .prepare("SELECT amount FROM payout_batch_items WHERE batch_id=?1")
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(batches.len());
+        for (batch_id, txid, created_at) in batches {
+            let amounts = items
+                .query_map(params![batch_id as i64], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            let mut miners: u64 = 0;
+            let mut total: u128 = 0;
+            for a in amounts {
+                let raw = a.map_err(|e| e.to_string())?;
+                let v: u128 = raw.trim().parse().map_err(|_| "bad payout amount")?;
+                total = total.checked_add(v).ok_or("payout total overflow")?;
+                miners += 1;
+            }
+            out.push(PayoutBatchSummary {
+                batch_id,
+                txid,
+                created_at,
+                miners,
+                total: total.to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Number of confirmed payout batches.
+    pub fn confirmed_payout_count(&self) -> Result<u64, String> {
+        let c = self.lock()?;
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM payout_batches WHERE status='confirmed' AND txid IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n as u64)
+    }
+
     /// Bounded miner lookup. Recent payouts are capped at `payout_limit`.
     pub fn miner_lookup(
         &self,
@@ -1229,6 +1297,21 @@ pub struct StoreStats {
     pub blocks: Vec<BlockRow>,
     /// Miners.
     pub miners: Vec<MinerRow>,
+}
+
+/// One confirmed payout batch for the public recent-payouts list.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PayoutBatchSummary {
+    /// Batch id.
+    pub batch_id: u64,
+    /// Transaction id.
+    pub txid: Option<String>,
+    /// Unix seconds when the batch was created.
+    pub created_at: u64,
+    /// Number of miner addresses paid in this batch.
+    pub miners: u64,
+    /// Total paid to miners in this batch, base units.
+    pub total: String,
 }
 
 /// One payout row for miner lookup.

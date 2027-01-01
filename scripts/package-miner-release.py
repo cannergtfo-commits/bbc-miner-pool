@@ -21,16 +21,26 @@ ZIP_DATE = (2020, 1, 1, 0, 0, 0)
 
 README_WINDOWS = """\
 BBC Miner 2 (BBC pool miner)
-Mine on BBC mainnet. Pool fee: 0%.
+Mine on BBC mainnet. Pool #1 fee: 0%. Pool #2 fee: 0.1%.
 
 1. Double-click start-pool-miner.bat
 2. Paste your bbc1q... payout address
 3. Click Start
 
-Watch live stats and payouts at https://pool.blazarforce.net/
-Pool fee: 0%.
+Watch live stats and payouts at https://pool.blazarforce.net/ (Pool #1)
+or https://pool2.blazarforce.net/ (Pool #2)
+Pool #1 fee: 0%. Pool #2 fee: 0.1%.
 
 Leave the console window open while you mine. Closing it stops the miner.
+
+CHOOSE A POOL
+- Pool #1, 0% fee: pool.blazarforce.net (GPU port 3333, CPU port 3334)
+- Pool #2, 0.1% fee: pool2.blazarforce.net (GPU port 3335, CPU port 3336)
+- Custom: type any pool host:port
+In the Pool card, pick Pool #1, Pool #2 or Custom. The picker sets the right
+port for your GPU or CPU backend and remembers your choice.
+CPU mining is easy to start, slow to earn.
+
 
 NEW IN BBC MINER 2
 - GPU and CPU usage: use the Usage slider or the 10%, 25%, 50%, 80% and 100%
@@ -59,16 +69,26 @@ Key files are stored in the wallets folder of %APPDATA%\\bbc-pool-miner.
 
 README_LINUX = """\
 BBC Miner 2 (BBC pool miner)
-Mine on BBC mainnet. Pool fee: 0%.
+Mine on BBC mainnet. Pool #1 fee: 0%. Pool #2 fee: 0.1%.
 
 1. Run ./start-pool-miner.sh
 2. Paste your bbc1q... payout address
 3. Click Start
 
-Watch live stats and payouts at https://pool.blazarforce.net/
-Pool fee: 0%.
+Watch live stats and payouts at https://pool.blazarforce.net/ (Pool #1)
+or https://pool2.blazarforce.net/ (Pool #2)
+Pool #1 fee: 0%. Pool #2 fee: 0.1%.
 
 Leave the terminal open while you mine. Closing it stops the miner.
+
+CHOOSE A POOL
+- Pool #1, 0% fee: pool.blazarforce.net (GPU port 3333, CPU port 3334)
+- Pool #2, 0.1% fee: pool2.blazarforce.net (GPU port 3335, CPU port 3336)
+- Custom: type any pool host:port
+In the Pool card, pick Pool #1, Pool #2 or Custom. The picker sets the right
+port for your GPU or CPU backend and remembers your choice.
+CPU mining is easy to start, slow to earn.
+
 
 NEW IN BBC MINER 2
 - GPU and CPU usage: use the Usage slider or the 10%, 25%, 50%, 80% and 100%

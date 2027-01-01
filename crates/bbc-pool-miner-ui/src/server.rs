@@ -199,6 +199,8 @@ struct AppInner {
     seq: Mutex<u64>,
     gpus: Mutex<Option<bbc_pool_miner::GpuInventory>>,
     wallet: crate::wallet_panel::WalletState,
+    /// Cached Pool #1 / Pool #2 live stats for the pool picker.
+    pool_directory: Mutex<Option<(Instant, Value)>>,
 }
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -232,6 +234,7 @@ impl App {
                 seq: Mutex::new(0),
                 gpus: Mutex::new(Some(gpus)),
                 wallet: crate::wallet_panel::WalletState::new(data),
+                pool_directory: Mutex::new(None),
             }),
         }
     }
@@ -249,6 +252,47 @@ impl App {
             .map(|n| n.get())
             .unwrap_or(1)
             .min(settings::MAX_THREADS)
+    }
+
+    /// Live miners and hashrate of Pool #1 and Pool #2 for the pool picker.
+    ///
+    /// Fetched by this program (the page itself only talks to localhost) and
+    /// cached for 60 s. A pool that cannot be reached is reported with an error
+    /// and the picker simply shows no live numbers for it.
+    fn pool_directory(&self) -> Value {
+        const CACHE: Duration = Duration::from_secs(60);
+        {
+            let c = lk(&self.inner.pool_directory);
+            if let Some((at, v)) = c.as_ref()
+                && at.elapsed() < CACHE
+            {
+                return v.clone();
+            }
+        }
+        let one = |base: &str| -> Value {
+            match bbc_pool_miner::wallet_rpc::public_https_get(base, "/api/pools") {
+                Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+                    Ok(j) => {
+                        let pool = j.get("pools").and_then(|p| p.get(0));
+                        let stats = pool.and_then(|p| p.get("poolStats"));
+                        json!({
+                            "miners": stats.and_then(|s| s.get("connectedMiners")).and_then(Value::as_u64).unwrap_or(0),
+                            "hashrate": stats.and_then(|s| s.get("poolHashrate")).and_then(Value::as_f64).unwrap_or(0.0),
+                            "fee_percent": pool.and_then(|p| p.get("poolFeePercent")).and_then(Value::as_f64),
+                        })
+                    }
+                    Err(_) => json!({ "error": "bad pool response" }),
+                },
+                Ok((code, _)) => json!({ "error": format!("pool http {code}") }),
+                Err(e) => json!({ "error": e }),
+            }
+        };
+        let v = json!({
+            "pool1": one("https://pool.blazarforce.net"),
+            "pool2": one("https://pool2.blazarforce.net"),
+        });
+        *lk(&self.inner.pool_directory) = Some((Instant::now(), v.clone()));
+        v
     }
 
     fn snapshot_json(&self) -> Value {
@@ -298,6 +342,7 @@ impl App {
             "cpu_cores": Self::cpu_cores(),
             "settings": {
                 "pool": settings.pool,
+                "pool_choice": settings.pool_choice,
                 "tls": settings.tls,
                 "address": settings.address,
                 "address_ok": address_ok,
@@ -488,6 +533,7 @@ impl App {
             "/favicon-gold.svg" => asset("image/svg+xml", FAVICON),
             "/favicon-classic.svg" => asset("image/svg+xml", FAVICON_CLASSIC),
             "/api/state" => json_ok(self.snapshot_json()),
+            "/api/pool-directory" => json_ok(self.pool_directory()),
             _ => (StatusCode::NOT_FOUND, "not found").into_response(),
         }
     }

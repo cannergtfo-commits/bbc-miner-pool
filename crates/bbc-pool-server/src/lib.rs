@@ -63,6 +63,12 @@ const MAX_SUBMITS_PER_MIN: usize = 180;
 const HARD_SUBMITS_PER_MIN: usize = 360;
 /// Hashrate averaging window for `/stats` and per-miner lookup.
 const HASHRATE_WINDOW_SECS: u64 = 300;
+/// Recent payout batches listed by `GET /api/payouts`.
+const RECENT_PAYOUTS_LIMIT: u64 = 20;
+/// How long the public recent-payouts response is cached.
+const PAYOUTS_CACHE_SECS: u64 = 30;
+/// Max new `bbc_getTransaction` height lookups per cache refresh.
+const PAYOUT_HEIGHT_LOOKUPS_PER_REFRESH: usize = 25;
 
 /// Submitted share fields from `mining.submit`.
 struct ShareSubmit<'a> {
@@ -121,6 +127,10 @@ pub struct Pool {
     prefixes: Mutex<u32>,
     seen: Mutex<HashSet<(String, u64)>>,
     limiter: Arc<ConnLimiter>,
+    /// Cached public recent-payouts response.
+    payouts_cache: Mutex<Option<(Instant, Value)>>,
+    /// Confirmed payout txid -> inclusion block height (immutable once known).
+    payout_heights: Mutex<HashMap<String, u64>>,
 }
 
 impl Pool {
@@ -145,6 +155,8 @@ impl Pool {
             prefixes: Mutex::new(0),
             seen: Mutex::new(HashSet::new()),
             limiter,
+            payouts_cache: Mutex::new(None),
+            payout_heights: Mutex::new(HashMap::new()),
         })
     }
 
@@ -316,7 +328,144 @@ impl Pool {
         }))
     }
 
-    /// Advertised GPU / high-hashrate Stratum endpoint.
+    /// Public recent payout batches (`GET /api/payouts`).
+    ///
+    /// Served from a short cache so page views do not hit SQLite or the node
+    /// repeatedly. Inclusion heights come from `bbc_getTransaction` and are
+    /// looked up once per txid, then remembered; at most
+    /// `PAYOUT_HEIGHT_LOOKUPS_PER_REFRESH` new lookups run per refresh.
+    pub fn payouts_json(&self) -> Result<Value, String> {
+        let mut cache = self
+            .payouts_cache
+            .lock()
+            .map_err(|_| "payouts cache lock".to_string())?;
+        if let Some((at, v)) = cache.as_ref()
+            && at.elapsed() < Duration::from_secs(PAYOUTS_CACHE_SECS)
+        {
+            return Ok(v.clone());
+        }
+        let batches = self.store.recent_confirmed_payouts(RECENT_PAYOUTS_LIMIT)?;
+        let confirmed = self.store.confirmed_payout_count()?;
+        let total_paid = self.store.total_paid_base_units()?;
+        let mut heights = self
+            .payout_heights
+            .lock()
+            .map_err(|_| "payout heights lock".to_string())?;
+        let mut lookups = 0usize;
+        let mut rows = Vec::with_capacity(batches.len());
+        for b in &batches {
+            let mut block: Option<u64> = None;
+            if let Some(txid) = b.txid.as_deref() {
+                if let Some(h) = heights.get(txid) {
+                    block = Some(*h);
+                } else if lookups < PAYOUT_HEIGHT_LOOKUPS_PER_REFRESH {
+                    lookups += 1;
+                    if let Ok(tx) = self.rpc.get_transaction(txid)
+                        && let Some(h) = tx.get("height").and_then(Value::as_u64)
+                    {
+                        heights.insert(txid.to_string(), h);
+                        block = Some(h);
+                    }
+                }
+            }
+            rows.push(json!({
+                "batch_id": b.batch_id,
+                "time": b.created_at,
+                "block": block,
+                "txid": b.txid,
+                "miners": b.miners,
+                "total": b.total,
+            }));
+        }
+        // Bound the height map: only recent txids matter.
+        if heights.len() > 512 {
+            let keep: HashSet<&str> = batches.iter().filter_map(|b| b.txid.as_deref()).collect();
+            heights.retain(|k, _| keep.contains(k.as_str()));
+        }
+        let last_time = batches.first().map(|b| b.created_at);
+        let v = json!({
+            "payouts": rows,
+            "count": batches.len(),
+            "confirmed_batches": confirmed,
+            "total_paid": total_paid.to_string(),
+            "last_payout_time": last_time,
+            "payout_contract": self.cfg.payout_contract,
+            "explorer_url": self.cfg.explorer_url,
+            "generated_at": Self::now(),
+            "cache_seconds": PAYOUTS_CACHE_SECS,
+        });
+        *cache = Some((Instant::now(), v.clone()));
+        Ok(v)
+    }
+
+    /// Minimal HTML text/attribute escaping for config values placed in the dashboard.
+    fn html_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Dashboard HTML with this instance's fee, name, Stratum endpoints and
+    /// the link to the other BBC pool filled in from config, so the page is
+    /// correct before (or without) JavaScript.
+    pub fn dashboard_html(&self, template: &str) -> String {
+        let fee_pct = fee::fee_percent_string(self.cfg.pool_fee_bps);
+        let miner2_copy = if self.cfg.pool_fee_bps > 0 {
+            format!(
+                "Mine Blazar Bot Chain (BBC) on this {fee_pct}% fee pool (the {fee_pct}% fee stays on the pool payout wallet to cover payout gas) with Windows or Linux. CPU mining is easy to start, slow to earn."
+            )
+        } else {
+            "Mine Blazar Bot Chain (BBC) on this 0% fee pool with Windows or Linux. CPU mining is easy to start, slow to earn.".to_string()
+        };
+        let footer_copy = if self.cfg.pool_fee_bps > 0 {
+            format!(
+                "Blazar Bot Chain (BBC) mining pool for beta mainnet. {fee_pct}% pool fee (covers payout gas). CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not yet independently audited."
+            )
+        } else {
+            "Blazar Bot Chain (BBC) mining pool for beta mainnet. 0% pool fee. CPU mining is easy to start, slow to earn. Beta · AI security-reviewed, not yet independently audited.".to_string()
+        };
+        let gpu = self.gpu_endpoint();
+        let gpu_port = port_number(&gpu, DEFAULT_GPU_PORT).to_string();
+        let cpu = self.cpu_endpoint();
+        let (cpu_endpoint, cpu_port, cpu_hidden) = match &cpu {
+            Some(c) => (c.clone(), port_number(c, DEFAULT_CPU_PORT).to_string(), ""),
+            None => (String::new(), String::new(), " hidden"),
+        };
+        let host = self.cfg.public_host.trim().to_ascii_lowercase();
+        let other_pool = if host.starts_with("pool2.") || self.cfg.pool_name.trim() == "BBC Pool 2"
+        {
+            r#"Also: <a href="https://pool.blazarforce.net">Pool #1 · 0% fee</a>"#
+        } else {
+            r#"Also: <a href="https://pool2.blazarforce.net">Pool #2 · 0.1% fee</a>"#
+        };
+        let tagline = if self.cfg.pool_tagline.trim().is_empty() {
+            "Blazar Bot Chain (BBC)".to_string()
+        } else {
+            self.cfg.pool_tagline.clone()
+        };
+        template
+            .replace("{{POOL_NAME}}", &Self::html_escape(&self.cfg.pool_name))
+            .replace("{{POOL_TAGLINE}}", &Self::html_escape(&tagline))
+            .replace("{{GPU_PORT}}", &gpu_port)
+            .replace("{{GPU_ENDPOINT}}", &Self::html_escape(&gpu))
+            .replace("{{CPU_PORT}}", &cpu_port)
+            .replace("{{CPU_ENDPOINT}}", &Self::html_escape(&cpu_endpoint))
+            .replace("{{CPU_HIDDEN}}", cpu_hidden)
+            .replace("{{FEE_PERCENT}}", &fee_pct)
+            .replace("{{MINER2_COPY}}", &Self::html_escape(&miner2_copy))
+            .replace("{{FOOTER_COPY}}", &Self::html_escape(&footer_copy))
+            .replace("{{OTHER_POOL_HTML}}", other_pool)
+    }
+
     pub fn gpu_endpoint(&self) -> String {
         advertised_endpoint(
             &self.cfg.public_host,
@@ -1342,6 +1491,16 @@ fn fees_from(est: &Value) -> Result<(u128, u128), String> {
     Ok((max_fee, tip))
 }
 
+/// Gas limit signed into every payout transaction.
+///
+/// The node refuses bbc_simulate for any transaction whose gas_limit is above
+/// rpc_simulate_gas_cap (default 5,000,000, GasAboveSimulateCap), and the pool
+/// simulates each payout before signing it, so this must stay at or below that cap.
+/// Measured on the real bbc-vm: a distribute call costs about 66k gas for one
+/// recipient plus about 10k per extra recipient, so 5,000,000 covers roughly 440
+/// recipients per batch. Larger batches would run out of gas and be refunded.
+pub const PAYOUT_GAS_LIMIT: u64 = 5_000_000;
+
 struct BuiltPayout {
     hex_tx: String,
     txid: String,
@@ -1417,7 +1576,7 @@ fn build_payout_tx(
             .ok_or("account.next_nonce")?,
     };
     let include_pk = acct.get("key_scheme").map(Value::is_null).unwrap_or(true);
-    let gas_limit = 20_000_000u64;
+    let gas_limit = PAYOUT_GAS_LIMIT;
     let est = pool
         .rpc
         .estimate_fee(Some(gas_limit), None)
@@ -1818,6 +1977,14 @@ mod tests {
     use bbc_crypto::Address;
     use bbc_pool_protocol::difficulty::share_target;
     use std::io::{Read, Write};
+
+    #[test]
+    fn payout_gas_limit_within_node_simulate_cap() {
+        // Default node rpc_simulate_gas_cap.
+        const { assert!(PAYOUT_GAS_LIMIT <= 5_000_000) };
+        // Headroom for the batches seen so far (a handful of recipients, < 300k gas).
+        const { assert!(PAYOUT_GAS_LIMIT >= 1_000_000) };
+    }
 
     #[test]
     fn authorize_rejects_zero_and_contract() {

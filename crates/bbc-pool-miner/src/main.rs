@@ -21,7 +21,9 @@ use std::path::PathBuf;
     subcommand_negates_reqs = true
 )]
 struct Cli {
-    /// Pool host:port.
+    /// Pool host:port. Pool #1 (0% fee): pool.blazarforce.net:3333 for GPU or
+    /// pool.blazarforce.net:3334 for CPU. Pool #2 (0.1% fee):
+    /// pool2.blazarforce.net:3335 for GPU or pool2.blazarforce.net:3336 for CPU.
     #[arg(long, default_value = "127.0.0.1:3333")]
     pool: String,
     /// Mainnet payout address (`bbc1…`). Required to mine; unused by wallet commands.
